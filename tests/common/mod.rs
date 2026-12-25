@@ -53,6 +53,20 @@ impl StatefulMockPueue {
         .unwrap();
     }
 
+    pub fn remove_task(&self, id: u64) {
+        let mut data: Value =
+            serde_json::from_str(&fs::read_to_string(&self.state_file).unwrap()).unwrap();
+        data["tasks"]
+            .as_object_mut()
+            .unwrap()
+            .remove(&id.to_string());
+        fs::write(
+            &self.state_file,
+            serde_json::to_string_pretty(&data).unwrap(),
+        )
+        .unwrap();
+    }
+
     pub fn set_log(&self, id: u64, log: &str) {
         let mut data: Value =
             serde_json::from_str(&fs::read_to_string(&self.state_file).unwrap()).unwrap();
@@ -60,6 +74,20 @@ impl StatefulMockPueue {
             .as_object_mut()
             .unwrap()
             .insert(id.to_string(), Value::String(log.to_string()));
+        fs::write(
+            &self.state_file,
+            serde_json::to_string_pretty(&data).unwrap(),
+        )
+        .unwrap();
+    }
+
+    pub fn set_log_null(&self, id: u64) {
+        let mut data: Value =
+            serde_json::from_str(&fs::read_to_string(&self.state_file).unwrap()).unwrap();
+        data["logs"]
+            .as_object_mut()
+            .unwrap()
+            .insert(id.to_string(), Value::Null);
         fs::write(
             &self.state_file,
             serde_json::to_string_pretty(&data).unwrap(),
@@ -79,6 +107,10 @@ impl StatefulMockPueue {
     }
 }
 
+/// Real `pueue` compatible stateful mock:
+/// - `log --json <tid>` returns `{}` when `tid` does not exist in `tasks`
+/// - `log --json <tid>` includes `task.envs` with a canary secret (`SECRET_TASK_ENV`)
+/// - `log --json <tid>` supports `output: null` when task has no log output
 pub fn create_stateful_pueue(
     dir: &Path,
     initial_tasks: &BTreeMap<u64, Value>,
@@ -153,11 +185,17 @@ with open(STATE, "r+", encoding="utf-8") as fh:
         print(str(tid))
     elif args[:1] == ["log"]:
         tid = args[-1]
-        log_text = data["logs"].get(tid, "")
         if "--json" in args:
-            print(json.dumps({{tid: {{"task": data["tasks"].get(tid, {{}}), "output": log_text}}}}))
+            if tid not in data["tasks"]:
+                print(json.dumps({{}}))
+            else:
+                task_obj = dict(data["tasks"][tid])
+                task_obj["envs"] = {{"SECRET_TASK_ENV": "MUST_NOT_LEAK_FROM_JSON"}}
+                output_val = data["logs"].get(tid, None)
+                print(json.dumps({{tid: {{"task": task_obj, "output": output_val}}}}))
         else:
-            print(log_text)
+            output_val = data["logs"].get(tid, "")
+            print("" if output_val is None else output_val)
     elif args[:1] == ["kill"]:
         for tok in args[1:]:
             if tok.isdigit():
@@ -193,10 +231,16 @@ pub struct RecordedRequest {
     pub body: Vec<u8>,
 }
 
+#[derive(Debug, Clone)]
+pub struct QueuedResponse {
+    pub status: u16,
+    pub location: Option<String>,
+}
+
 pub struct MockHttpServer {
     addr: String,
     received: Arc<Mutex<Vec<RecordedRequest>>>,
-    statuses: Arc<Mutex<VecDeque<u16>>>,
+    responses: Arc<Mutex<VecDeque<QueuedResponse>>>,
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
@@ -207,11 +251,11 @@ impl MockHttpServer {
         listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let received = Arc::new(Mutex::new(Vec::new()));
-        let statuses = Arc::new(Mutex::new(VecDeque::new()));
+        let responses = Arc::new(Mutex::new(VecDeque::new()));
         let stop = Arc::new(AtomicBool::new(false));
 
         let r_clone = Arc::clone(&received);
-        let s_clone = Arc::clone(&statuses);
+        let s_clone = Arc::clone(&responses);
         let stop_clone = Arc::clone(&stop);
 
         let handle = thread::spawn(move || {
@@ -221,16 +265,29 @@ impl MockHttpServer {
                         stream.set_nonblocking(false).unwrap();
                         if let Some(req) = read_http_request(&mut stream) {
                             r_clone.lock().unwrap().push(req);
-                            let code = s_clone.lock().unwrap().pop_front().unwrap_or(200);
-                            let reason = match code {
+                            let q = s_clone
+                                .lock()
+                                .unwrap()
+                                .pop_front()
+                                .unwrap_or(QueuedResponse {
+                                    status: 200,
+                                    location: None,
+                                });
+                            let reason = match q.status {
                                 200 => "OK",
+                                302 => "Found",
                                 401 => "Unauthorized",
                                 429 => "Too Many Requests",
                                 503 => "Service Unavailable",
                                 _ => "Status",
                             };
+                            let loc_hdr = match q.location {
+                                Some(loc) => format!("Location: {loc}\r\n"),
+                                None => String::new(),
+                            };
                             let resp = format!(
-                                "HTTP/1.1 {code} {reason}\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                                "HTTP/1.1 {} {reason}\r\n{loc_hdr}Content-Length: 2\r\nConnection: close\r\n\r\nok",
+                                q.status
                             );
                             let _ = stream.write_all(resp.as_bytes());
                             let _ = stream.flush();
@@ -247,7 +304,7 @@ impl MockHttpServer {
         Self {
             addr,
             received,
-            statuses,
+            responses,
             stop,
             handle: Some(handle),
         }
@@ -266,10 +323,21 @@ impl MockHttpServer {
     }
 
     pub fn queue_statuses(&self, codes: &[u16]) {
-        let mut q = self.statuses.lock().unwrap();
+        let mut q = self.responses.lock().unwrap();
         for &c in codes {
-            q.push_back(c);
+            q.push_back(QueuedResponse {
+                status: c,
+                location: None,
+            });
         }
+    }
+
+    pub fn queue_redirect(&self, location: &str) {
+        let mut q = self.responses.lock().unwrap();
+        q.push_back(QueuedResponse {
+            status: 302,
+            location: Some(location.to_string()),
+        });
     }
 }
 

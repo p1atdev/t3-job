@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::fs_sec::{current_uid, default_xdg_dir};
+use crate::fs_sec::{current_uid, default_xdg_dir, read_config_file_utf8};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GroupConfig {
@@ -103,6 +103,7 @@ pub struct RuntimePaths {
     pub state_dir: PathBuf,
     pub db_path: PathBuf,
     pub history_path: PathBuf,
+    pub history_path_overridden: bool,
 }
 
 impl RuntimePaths {
@@ -130,12 +131,17 @@ impl RuntimePaths {
         };
 
         let db_path = state_dir.join("state.sqlite3");
-        let history_path = if let Ok(p) = std::env::var("T3_JOB_HISTORY_FILE")
+        let (history_path, history_path_overridden) = if let Ok(p) =
+            std::env::var("T3_JOB_HISTORY_FILE")
             && !p.trim().is_empty()
         {
-            PathBuf::from(p)
+            (PathBuf::from(p), true)
+        } else if let Ok(p) = std::env::var("RACING_JOB_HISTORY_FILE")
+            && !p.trim().is_empty()
+        {
+            (PathBuf::from(p), true)
         } else {
-            state_dir.join("history.jsonl")
+            (state_dir.join("history.jsonl"), false)
         };
 
         Self {
@@ -143,17 +149,22 @@ impl RuntimePaths {
             state_dir,
             db_path,
             history_path,
+            history_path_overridden,
         }
     }
 }
 
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
-        if !path.exists() {
-            return Ok(Self::default());
+        match std::fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("failed to inspect config {}", path.display()));
+            }
+            Ok(_) => {}
         }
-        let raw = std::fs::read_to_string(path)
-            .with_context(|| format!("failed to read config {}", path.display()))?;
+        let raw = read_config_file_utf8(path)?;
         let cfg: Config = toml::from_str(&raw)
             .with_context(|| format!("failed to parse TOML config {}", path.display()))?;
         cfg.validate()?;
@@ -176,8 +187,11 @@ impl Config {
                 bail!("group '{name}' must have parallel >= 1");
             }
         }
-        for key in self.default_env.keys() {
+        for (key, val) in &self.default_env {
             validate_env_key(key)?;
+            if val.contains('\0') {
+                bail!("default_env value for '{key}' must not contain NUL bytes");
+            }
         }
         for (pname, profile) in &self.profiles {
             if let Some(g) = &profile.group
@@ -185,8 +199,11 @@ impl Config {
             {
                 bail!("profile '{pname}' references unknown group '{g}'");
             }
-            for key in profile.env.keys() {
+            for (key, val) in &profile.env {
                 validate_env_key(key)?;
+                if val.contains('\0') {
+                    bail!("profile '{pname}' env value for '{key}' must not contain NUL bytes");
+                }
             }
         }
         Ok(())
@@ -212,6 +229,11 @@ impl Config {
         {
             return PathBuf::from(lock);
         }
+        if let Ok(lock) = std::env::var("RACING_GPU_LOCK")
+            && !lock.trim().is_empty()
+        {
+            return PathBuf::from(lock);
+        }
         if let Some(lock) = &self.gpu_lock_path {
             return lock.clone();
         }
@@ -233,12 +255,15 @@ impl Config {
     }
 }
 
+/// Group name must start with an ASCII letter or digit and contain only `[A-Za-z0-9_-]`.
 pub fn validate_group_name(name: &str) -> Result<()> {
-    if name.is_empty()
-        || name.len() > 64
-        || !name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        bail!("invalid group name '{name}'");
+    };
+    if name.len() > 64
+        || !first.is_ascii_alphanumeric()
+        || !chars.all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     {
         bail!("invalid group name '{name}'");
     }

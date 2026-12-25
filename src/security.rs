@@ -10,6 +10,23 @@ use url::{Host, Url};
 
 type HmacSha256 = Hmac<Sha256>;
 
+const RESERVED_HEADERS: &[&str] = &[
+    "host",
+    "content-type",
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "keep-alive",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "upgrade",
+    "user-agent",
+    "x-t3-job-event",
+    "x-t3-job-watch-id",
+    "x-t3-job-dispatch-id",
+];
+
 /// Secret string wrapper that never prints its inner value in Debug formatting.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SecretString(String);
@@ -75,7 +92,7 @@ pub fn validate_alias(alias: &str) -> Result<()> {
     Ok(())
 }
 
-/// Validates an HTTP signature header name (RFC 7230 token characters).
+/// Validates an HTTP signature header name (RFC 7230 token characters) and rejects reserved headers.
 pub fn validate_header_name(header: &str) -> Result<()> {
     if header.is_empty() || header.len() > 128 {
         bail!("signature header name must be 1..=128 characters");
@@ -102,14 +119,32 @@ pub fn validate_header_name(header: &str) -> Result<()> {
     }) {
         bail!("invalid HTTP header name '{header}'");
     }
+    let lower = header.to_ascii_lowercase();
+    if RESERVED_HEADERS.contains(&lower.as_str()) {
+        bail!("header name '{header}' is reserved and cannot be used as a signature header");
+    }
     Ok(())
 }
 
+/// Validates signature prefix: rejects control chars, excessive length, and leading/trailing whitespace.
 pub fn validate_signature_prefix(prefix: &str) -> Result<()> {
     if prefix.len() > 64 || prefix.bytes().any(|b| b < 0x20 || b == 0x7f) {
         bail!("invalid signature prefix");
     }
+    if prefix != prefix.trim() {
+        bail!("signature prefix must not contain leading or trailing whitespace");
+    }
     Ok(())
+}
+
+/// Returns true iff `url` targets a strictly allowed loopback host (`127.0.0.1`, `localhost`, `[::1]`).
+pub fn is_loopback_url(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Ipv4(ip)) => ip == Ipv4Addr::LOCALHOST,
+        Some(Host::Ipv6(ip)) => ip == Ipv6Addr::LOCALHOST,
+        Some(Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        None => false,
+    }
 }
 
 /// Validates webhook URL strictly (fail-closed):
@@ -138,13 +173,7 @@ pub fn validate_webhook_url(raw: &str) -> Result<Url> {
             Ok(parsed)
         }
         "http" => {
-            let is_loopback = match parsed.host() {
-                Some(Host::Ipv4(ip)) => ip == Ipv4Addr::LOCALHOST,
-                Some(Host::Ipv6(ip)) => ip == Ipv6Addr::LOCALHOST,
-                Some(Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
-                None => false,
-            };
-            if !is_loopback {
+            if !is_loopback_url(&parsed) {
                 bail!(
                     "plaintext http:// webhook URL is rejected for non-loopback host (allowed: https://, http://127.0.0.1, http://localhost, http://[::1])"
                 );
@@ -224,6 +253,20 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(!err.contains("super_secret_token_999"));
+    }
+
+    #[test]
+    fn header_and_prefix_validation() {
+        assert!(validate_header_name("X-T3-Job-Signature").is_ok());
+        assert!(validate_header_name("Content-Type").is_err());
+        assert!(validate_header_name("host").is_err());
+        assert!(validate_header_name("Transfer-Encoding").is_err());
+        assert!(validate_header_name("X-T3-Job-Dispatch-Id").is_err());
+
+        assert!(validate_signature_prefix("sha256=").is_ok());
+        assert!(validate_signature_prefix("").is_ok());
+        assert!(validate_signature_prefix(" sha256=").is_err());
+        assert!(validate_signature_prefix("sha256= ").is_err());
     }
 
     #[test]

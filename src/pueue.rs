@@ -108,6 +108,29 @@ pub fn prepare_pueue_add(config: &Config, req: &SubmitRequest) -> Result<Prepare
         }
     }
 
+    // [P1-2] Reject empty or leading-hyphen executable names (e.g. `-c`, `-a`, `-l`)
+    // to prevent `bash` `/bin/sh` `exec -c` environment clearing or `flock -c` injection.
+    let exe = &req.command[0];
+    if exe.is_empty() || exe.starts_with('-') {
+        bail!(
+            "command executable cannot be empty or start with '-' (pass './{exe}' if running an executable starting with '-')"
+        );
+    }
+
+    if let Some(label) = &req.label
+        && label.contains('\0')
+    {
+        bail!("label must not contain NUL bytes");
+    }
+    if let Some(delay) = &req.delay
+        && (delay.starts_with('-')
+            || delay.contains('\n')
+            || delay.contains('\r')
+            || delay.contains('\0'))
+    {
+        bail!("invalid --delay value (must not start with '-' or contain newlines/NUL)");
+    }
+
     let profile = if let Some(pname) = &req.profile {
         Some(
             config
@@ -126,7 +149,7 @@ pub fn prepare_pueue_add(config: &Config, req: &SubmitRequest) -> Result<Prepare
         .unwrap_or_else(|| config.default_group.clone());
     let group_cfg = config.group(&group_name)?;
 
-    let cwd = if let Some(dir) = &req.cwd {
+    let raw_cwd = if let Some(dir) = &req.cwd {
         dir.clone()
     } else if let Some(dir) = profile.and_then(|p| p.cwd.clone()) {
         dir
@@ -134,21 +157,38 @@ pub fn prepare_pueue_add(config: &Config, req: &SubmitRequest) -> Result<Prepare
         std::env::current_dir().context("failed to determine current working directory")?
     };
 
+    // [P2-2] Normalize relative `--cwd` to an absolute path and reject non-UTF-8 / NUL.
+    let cwd = std::path::absolute(&raw_cwd)
+        .with_context(|| format!("failed to resolve working directory {}", raw_cwd.display()))?;
+    let cwd_str = cwd
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("working directory path is not valid UTF-8"))?
+        .to_string();
+    if cwd_str.contains('\0') {
+        bail!("working directory path must not contain NUL bytes");
+    }
+
     if !req.dry_run && !cwd.is_dir() {
         bail!("working directory does not exist: {}", cwd.display());
     }
 
-    // Merge env: config.default_env (only if unset or explicitly configured) -> profile.env -> req.env
+    // [P1-7] Merge env: config.default_env always exports caller's value if set else config default,
+    // followed by profile.env, then explicit --env flags.
     let mut env_map: BTreeMap<String, String> = BTreeMap::new();
     for (k, v) in &config.default_env {
         validate_env_key(k)?;
-        if std::env::var_os(k).is_none() {
-            env_map.insert(k.clone(), v.clone());
+        let effective = std::env::var(k).unwrap_or_else(|_| v.clone());
+        if effective.contains('\0') {
+            bail!("environment variable value for '{k}' must not contain NUL bytes");
         }
+        env_map.insert(k.clone(), effective);
     }
     if let Some(prof) = profile {
         for (k, v) in &prof.env {
             validate_env_key(k)?;
+            if v.contains('\0') {
+                bail!("profile environment variable value for '{k}' must not contain NUL bytes");
+            }
             env_map.insert(k.clone(), v.clone());
         }
     }
@@ -188,21 +228,25 @@ pub fn prepare_pueue_add(config: &Config, req: &SubmitRequest) -> Result<Prepare
         .collect::<Vec<_>>()
         .join(" ");
 
+    // POSIX-portable guard (works identically on dash & bash) preventing `exec -c` / `exec -l` / `exec -a`.
     let wrapped_command = if group_cfg.gpu_lock && !req.no_gpu_lock {
         let gpu_lock = config.effective_gpu_lock_path();
-        let gpu_lock_str = gpu_lock.to_string_lossy();
+        let gpu_lock_str = gpu_lock
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("gpu lock path is not valid UTF-8"))?;
         if gpu_lock_str.contains('\0') {
             bail!("gpu lock path must not contain NUL bytes");
         }
         format!(
-            "{export_prefix}exec flock -o -- {} /bin/sh -c 'exec \"$@\"' sh {quoted_args}",
-            sh_quote(&gpu_lock_str)
+            "{export_prefix}exec flock -o -- {} /bin/sh -c 'case \"$1\" in \"\"|-*) printf \"%s\\n\" \"t3-job: refusing executable starting with -\" >&2; exit 127 ;; *) exec \"$@\" ;; esac' sh {quoted_args}",
+            sh_quote(gpu_lock_str)
         )
     } else {
-        format!("{export_prefix}set -- {quoted_args}; exec \"$@\"")
+        format!(
+            "{export_prefix}set -- {quoted_args}; case \"$1\" in ''|-*) printf '%s\\n' 't3-job: refusing executable starting with -' >&2; exit 127 ;; *) exec \"$@\" ;; esac"
+        )
     };
 
-    let cwd_str = cwd.to_string_lossy().to_string();
     let mut pueue_args = vec![
         "add".to_string(),
         "--print-task-id".to_string(),
@@ -341,6 +385,13 @@ pub struct PueueTaskInfo {
 pub struct PueueStatus {
     pub groups: BTreeMap<String, Value>,
     pub tasks: BTreeMap<u64, PueueTaskInfo>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TaskLogResult {
+    pub found: bool,
+    pub log: String,
+    pub truncated: bool,
 }
 
 pub fn parse_pueue_status_json(raw: &str) -> Result<PueueStatus> {
@@ -626,15 +677,20 @@ impl PueueClient {
         Ok(out.stdout)
     }
 
-    /// Fetches the last `max_lines` lines of a task's output, bounded to `max_bytes`.
+    /// [P1-3] Fetches the last `max_lines` lines of a task's output, bounded to `max_bytes`.
+    /// When `pueue log --json` parses as JSON, NEVER falls back to raw stdout (prevents `task.envs` leaks).
     pub fn task_log_tail(
         &self,
         task_id: u64,
         max_lines: usize,
         max_bytes: usize,
-    ) -> Result<(String, bool)> {
+    ) -> Result<TaskLogResult> {
         if max_lines == 0 || max_bytes == 0 {
-            return Ok((String::new(), false));
+            return Ok(TaskLogResult {
+                found: true,
+                log: String::new(),
+                truncated: false,
+            });
         }
         let args = vec![
             "log".to_string(),
@@ -647,8 +703,22 @@ impl PueueClient {
         if !out.success {
             bail!("pueue log failed for task {task_id}: {}", out.stderr.trim());
         }
-        let raw_log = extract_task_log_from_json(&out.stdout, task_id).unwrap_or(out.stdout);
-        Ok(tail_lines_and_bytes(&raw_log, max_lines, max_bytes))
+
+        let parsed: Value = serde_json::from_str(&out.stdout)
+            .context("unexpected non-JSON output from `pueue log --json`")?;
+        let Some(raw_log) = extract_task_log_from_json(&parsed, task_id)? else {
+            return Ok(TaskLogResult {
+                found: false,
+                log: String::new(),
+                truncated: false,
+            });
+        };
+        let (log, truncated) = tail_lines_and_bytes(&raw_log, max_lines, max_bytes);
+        Ok(TaskLogResult {
+            found: true,
+            log,
+            truncated,
+        })
     }
 
     /// Runs pueue with inherited stdio (for interactive CLI passthrough commands).
@@ -715,25 +785,33 @@ struct CapturedOutput {
     stderr: String,
 }
 
-fn extract_task_log_from_json(raw: &str, task_id: u64) -> Option<String> {
-    let val: Value = serde_json::from_str(raw).ok()?;
-    let map = val.as_object()?;
+/// Extracts task output strictly from parsed `pueue log --json`:
+/// - Returns `Ok(None)` if `task_id` is absent (e.g. `{}`).
+/// - Returns `Ok(Some(""))` if task exists and `output` is `null` or omitted.
+/// - Never leaks `task.envs` or raw JSON strings.
+fn extract_task_log_from_json(val: &Value, task_id: u64) -> Result<Option<String>> {
+    let Some(map) = val.as_object() else {
+        bail!("unexpected non-object JSON from `pueue log --json`");
+    };
     let id_key = task_id.to_string();
-    if let Some(entry) = map.get(&id_key) {
-        if let Some(s) = entry.as_str() {
-            return Some(s.to_string());
-        }
-        if let Some(output) = entry.get("output").and_then(Value::as_str) {
-            return Some(output.to_string());
-        }
+    let Some(entry) = map.get(&id_key) else {
+        return Ok(None);
+    };
+    if let Some(s) = entry.as_str() {
+        return Ok(Some(s.to_string()));
     }
-    if let Some(output) = map.get("output").and_then(Value::as_str) {
-        return Some(output.to_string());
+    if let Some(obj) = entry.as_object() {
+        return match obj.get("output") {
+            Some(Value::String(s)) => Ok(Some(s.clone())),
+            Some(Value::Null) | None => Ok(Some(String::new())),
+            Some(_) => bail!("unexpected `output` field type in `pueue log --json`"),
+        };
     }
-    None
+    bail!("unexpected task entry type in `pueue log --json`")
 }
 
 /// Keeps at most `max_lines` trailing lines and at most `max_bytes` trailing bytes (UTF-8 safe).
+/// Handles `max_lines == 1` cleanly without newlines or panics.
 /// Returns `(result, was_truncated)`.
 pub fn tail_lines_and_bytes(raw: &str, max_lines: usize, max_bytes: usize) -> (String, bool) {
     if max_lines == 0 || max_bytes == 0 {
@@ -754,8 +832,13 @@ pub fn tail_lines_and_bytes(raw: &str, max_lines: usize, max_bytes: usize) -> (S
 
     // Truncate from the front to retain the most recent bytes on a valid UTF-8 boundary.
     truncated = true;
-    const MARKER: &str = "...[truncated]\n";
-    if max_bytes <= MARKER.len() {
+    let marker = if max_lines == 1 {
+        "..[truncated] "
+    } else {
+        "...[truncated]\n"
+    };
+
+    if max_bytes <= marker.len() {
         let mut start = joined.len().saturating_sub(max_bytes);
         while start < joined.len() && !joined.is_char_boundary(start) {
             start += 1;
@@ -763,24 +846,23 @@ pub fn tail_lines_and_bytes(raw: &str, max_lines: usize, max_bytes: usize) -> (S
         return (joined[start..].to_string(), true);
     }
 
-    let budget = max_bytes - MARKER.len();
+    let budget = max_bytes - marker.len();
     let mut start = joined.len().saturating_sub(budget);
     while start < joined.len() && !joined.is_char_boundary(start) {
         start += 1;
     }
     let mut tail_slice = &joined[start..];
-    // Ensure adding MARKER line never exceeds `max_lines` total lines.
     if max_lines > 1
         && tail_slice.lines().count() >= max_lines
         && let Some(nl) = tail_slice.find('\n')
     {
         tail_slice = &tail_slice[nl + 1..];
     }
-    let mut out = String::with_capacity(MARKER.len() + tail_slice.len());
-    out.push_str(MARKER);
+    let mut out = String::with_capacity(marker.len() + tail_slice.len());
+    out.push_str(marker);
     out.push_str(tail_slice);
     debug_assert!(out.len() <= max_bytes);
-    debug_assert!(out.lines().count() <= max_lines.max(1));
+    debug_assert!(out.lines().count() <= max_lines);
     (out, truncated)
 }
 
@@ -807,7 +889,7 @@ mod tests {
     }
 
     #[test]
-    fn tail_lines_and_bytes_utf8_safe() {
+    fn tail_lines_and_bytes_utf8_safe_and_single_line() {
         let text = (0..50)
             .map(|i| format!("line-{i:02}-日本語テキスト"))
             .collect::<Vec<_>>()
@@ -815,6 +897,21 @@ mod tests {
         let (out, trunc) = tail_lines_and_bytes(&text, 30, 200);
         assert!(trunc);
         assert!(out.len() <= 200);
+        assert!(out.lines().count() <= 30);
         assert!(out.ends_with("line-49-日本語テキスト"));
+
+        // [P2-1] max_lines == 1 must never panic and must stay <= 1 line & <= max_bytes
+        let single_long = format!("prefix-{}-日本語END", "a".repeat(200));
+        let (out1, trunc1) = tail_lines_and_bytes(&single_long, 1, 64);
+        assert!(trunc1);
+        assert!(out1.len() <= 64);
+        assert_eq!(out1.lines().count(), 1);
+        assert!(out1.ends_with("日本語END"));
+
+        // Very tiny max_bytes <= marker.len()
+        let (out_tiny, trunc_tiny) = tail_lines_and_bytes(&single_long, 1, 8);
+        assert!(trunc_tiny);
+        assert!(out_tiny.len() <= 8);
+        assert!(out_tiny.lines().count() <= 1);
     }
 }

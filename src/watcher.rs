@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use chrono::Utc;
 use serde::Serialize;
 
@@ -11,9 +11,11 @@ use crate::store::{
 use crate::webhook::{DeliveryOutcome, WebhookClient};
 
 pub const MAX_FAILED_LOG_BYTES: usize = 8192;
+const RECENT_HISTORY_WINDOW_SECS: i64 = 600;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct WebhookPayload {
+    pub dispatch_id: i64,
     pub event: String,
     pub watch_id: String,
     pub label: Option<String>,
@@ -76,14 +78,44 @@ pub struct WatchSpec<'a> {
     pub log_tail_lines: u32,
 }
 
-/// Registers a watcher and immediately checks `pueue status --json` so short-lived
-/// or already-completed tasks are never missed (zero race window).
+/// Registers a watcher after verifying `pueue status --json` succeeds and every requested
+/// task ID exists in `pueue` (or recent `history`), then immediately checks for race-free dispatch.
 pub fn add_watch_and_evaluate(
     store: &mut StateStore,
     pueue: &PueueClient,
     webhook: &WebhookClient,
     spec: WatchSpec<'_>,
 ) -> Result<WatchAddResult> {
+    if spec.task_ids.is_empty() {
+        bail!("watch requires at least one task id");
+    }
+
+    // [P1-5] Never swallow pueue status errors on watch add; verify every task ID exists.
+    let mut eval_tasks = pueue.status_json()?.tasks;
+    let missing_live: Vec<u64> = spec
+        .task_ids
+        .iter()
+        .copied()
+        .filter(|id| !eval_tasks.contains_key(id))
+        .collect();
+    if !missing_live.is_empty() {
+        let recent = store.find_recent_history_tasks(&missing_live, RECENT_HISTORY_WINDOW_SECS)?;
+        let mut unknown = Vec::new();
+        for id in missing_live {
+            if let Some(info) = recent.get(&id) {
+                eval_tasks.insert(id, info.clone());
+            } else {
+                unknown.push(id);
+            }
+        }
+        if !unknown.is_empty() {
+            bail!(
+                "task ID(s) not found in pueue status or recent history: {:?}",
+                unknown
+            );
+        }
+    }
+
     let watcher = store.create_watcher(
         spec.hook_alias,
         spec.task_ids,
@@ -92,21 +124,65 @@ pub fn add_watch_and_evaluate(
         spec.log_tail_lines,
     )?;
 
-    let live_tasks = match pueue.status_json() {
-        Ok(status) => status.tasks,
-        Err(_) => BTreeMap::new(),
-    };
+    // Re-query live status after watcher insert to close the narrow window between
+    // pre-check and DB insert, falling back to `eval_tasks` for any just-cleaned task.
+    if let Ok(fresh) = pueue.status_json() {
+        for (id, info) in fresh.tasks {
+            eval_tasks.insert(id, info);
+        }
+    }
 
-    let claimed = store.claim_triggered_dispatches(&live_tasks, Some(&watcher.id), None)?;
+    let claimed = store.claim_triggered_dispatches(&eval_tasks, Some(&watcher.id), None)?;
     let immediate_dispatches = execute_dispatches(store, pueue, webhook, claimed);
 
-    // Re-read watcher so returned state reflects whether it already fired.
+    // Re-read watcher so returned state reflects whether it already dispatched/delivered.
     let updated_watcher = store.get_watcher(&watcher.id)?.unwrap_or(watcher);
 
     Ok(WatchAddResult {
         watcher: updated_watcher,
         immediate_dispatches,
     })
+}
+
+/// Retries failed or stale-lease dispatches (optionally filtered to a single `watch_id`).
+pub fn retry_failed_dispatches(
+    store: &mut StateStore,
+    webhook: &WebhookClient,
+    watch_id: Option<&str>,
+) -> Result<Vec<DispatchSummary>> {
+    let items = store.claim_retryable_dispatches(watch_id)?;
+    let mut summaries = Vec::with_capacity(items.len());
+
+    for item in items {
+        let delivery = webhook.send(
+            &item.hook,
+            &item.event,
+            &item.watch_id,
+            item.dispatch_id,
+            item.payload_json.as_bytes(),
+        );
+        let _ = store.finalize_dispatch(
+            item.dispatch_id,
+            &item.payload_json,
+            delivery.delivered,
+            delivery.http_status,
+            delivery.attempts,
+            delivery.error.as_deref(),
+        );
+        summaries.push(DispatchSummary {
+            dispatch_id: item.dispatch_id,
+            watch_id: item.watch_id,
+            hook_alias: item.hook.alias,
+            event: item.event,
+            outcome: item.outcome,
+            delivered: delivery.delivered,
+            http_status: delivery.http_status,
+            attempts: delivery.attempts,
+            error: delivery.error,
+        });
+    }
+
+    Ok(summaries)
 }
 
 /// Handles `pueued` daemon callback: `t3-job callback <task_id> [exit_code]`.
@@ -139,23 +215,23 @@ pub fn handle_pueue_callback(
     };
 
     let recorded_at = Utc::now().to_rfc3339();
-    let history_record = if let Some(task) = live_tasks.get(&task_id) {
-        let done = task.lifecycle.done_result();
-        HistoryRecord {
+    // [P1-5] Only record `Done` terminal tasks in history (ignore non-Done states like Running/Queued).
+    let maybe_history = if let Some(task) = live_tasks.get(&task_id) {
+        task.lifecycle.done_result().map(|done| HistoryRecord {
             recorded_at,
             id: task_id,
             group: task.group.clone(),
             label: task.label.clone(),
             path: task.path.clone(),
-            result: task.lifecycle.status_label().to_string(),
-            exit_code: done.and_then(DoneResult::exit_code),
+            result: done.result_label().to_string(),
+            exit_code: done.exit_code(),
             enqueued_at: task.enqueued_at.clone(),
             start: task.start.clone(),
             end: task.end.clone(),
             command: task.command.clone(),
-            spawn_error: done.and_then(DoneResult::spawn_error).map(String::from),
+            spawn_error: done.spawn_error().map(String::from),
             status_lookup: None,
-        }
+        })
     } else {
         let (result_str, done_res) = match fallback_exit {
             Some(0) => ("Success".to_string(), DoneResult::Success),
@@ -181,7 +257,7 @@ pub fn handle_pueue_callback(
                 duration_secs: None,
             },
         );
-        HistoryRecord {
+        Some(HistoryRecord {
             recorded_at,
             id: task_id,
             group: None,
@@ -195,10 +271,12 @@ pub fn handle_pueue_callback(
             command: None,
             spawn_error: None,
             status_lookup: Some("missing_or_cleaned".to_string()),
-        }
+        })
     };
 
-    store.record_history(&history_record)?;
+    if let Some(history_record) = maybe_history {
+        store.record_history(&history_record)?;
+    }
 
     let claimed = store.claim_triggered_dispatches(&live_tasks, None, Some(task_id))?;
     Ok(execute_dispatches(store, pueue, webhook, claimed))
@@ -215,10 +293,13 @@ fn execute_dispatches(
     for item in claimed {
         let payload = build_payload(&item, pueue);
         let payload_json = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
+        let _ = store.store_dispatch_payload(item.dispatch_id, &payload_json);
+
         let delivery: DeliveryOutcome = webhook.send(
             &item.hook,
             &item.event,
             &item.watcher.id,
+            item.dispatch_id,
             payload_json.as_bytes(),
         );
 
@@ -266,8 +347,8 @@ fn build_payload(claimed: &ClaimedDispatch, pueue: &PueueClient) -> WebhookPaylo
             pueue
                 .task_log_tail(task.id, max_lines, MAX_FAILED_LOG_BYTES)
                 .ok()
-                .map(|(text, _)| text)
-                .filter(|s| !s.is_empty())
+                .filter(|r| r.found && !r.log.is_empty())
+                .map(|r| r.log)
         } else {
             None
         };
@@ -286,6 +367,7 @@ fn build_payload(claimed: &ClaimedDispatch, pueue: &PueueClient) -> WebhookPaylo
     }
 
     WebhookPayload {
+        dispatch_id: claimed.dispatch_id,
         event: claimed.event.clone(),
         watch_id: claimed.watcher.id.clone(),
         label: claimed.watcher.label.clone(),

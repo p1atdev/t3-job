@@ -7,11 +7,13 @@ use serde::Deserialize;
 
 use crate::AppContext;
 use crate::config::parse_env_assignment;
-use crate::fs_sec::read_regular_file_utf8;
+use crate::fs_sec::{read_secret_file_utf8, read_secure_tail_lines};
 use crate::pueue::{SubmitRequest, parse_priority, parse_task_id_list, prepare_pueue_add};
 use crate::security::{SecretString, SignatureEncoding};
 use crate::store::{DEFAULT_LOG_TAIL_LINES, HookUpsertParams, WatchMode};
-use crate::watcher::{WatchSpec, add_watch_and_evaluate, handle_pueue_callback};
+use crate::watcher::{
+    WatchSpec, add_watch_and_evaluate, handle_pueue_callback, retry_failed_dispatches,
+};
 
 const MAX_STDIN_SECRET_BYTES: usize = 64 * 1024;
 const DEFAULT_WATCH_RETENTION_DAYS: u32 = 14;
@@ -92,7 +94,9 @@ pub enum Commands {
     },
     /// Pueued daemon completion callback (`t3-job callback {{ id }} {{ exit_code }}`)
     Callback {
+        #[arg(allow_hyphen_values = true)]
         task_id: String,
+        #[arg(allow_hyphen_values = true)]
         exit_code: Option<String>,
     },
     /// Run stdio JSON-RPC 2.0 MCP server
@@ -169,8 +173,8 @@ pub struct SubmitArgs {
     #[arg(long)]
     pub json: bool,
 
-    /// Command to execute (pass after `--`)
-    #[arg(last = true)]
+    /// Command to execute (recommended after `--`; also accepts trailing command directly)
+    #[arg(trailing_var_arg = true)]
     pub command: Vec<String>,
 }
 
@@ -217,10 +221,10 @@ pub enum HookAction {
 
 #[derive(Debug, Args)]
 pub struct HookSetArgs {
-    /// Hook alias (e.g. thread-main)
+    /// Hook alias (recommend thread-specific alias, e.g. thread-<short-id>)
     pub alias: String,
 
-    /// Read JSON object {url|webhook_url, secret?, header?, prefix?, encoding?, ttl_days?} from stdin
+    /// Read JSON object {url|webhook_url, secret?, header?, prefix?, encoding?, ttl_days?, overwrite?} from stdin
     #[arg(long)]
     pub json_stdin: bool,
 
@@ -228,7 +232,7 @@ pub struct HookSetArgs {
     #[arg(long)]
     pub url_stdin: bool,
 
-    /// Read optional HMAC secret from a regular file (O_NOFOLLOW)
+    /// Read optional HMAC secret from a 0600 regular file (O_NOFOLLOW)
     #[arg(long)]
     pub secret_file: Option<PathBuf>,
 
@@ -248,6 +252,10 @@ pub struct HookSetArgs {
     #[arg(long)]
     pub ttl_days: Option<u32>,
 
+    /// Allow overwriting an existing hook URL even while active watchers reference this alias
+    #[arg(long)]
+    pub overwrite: bool,
+
     /// Emit JSON output
     #[arg(long)]
     pub json: bool,
@@ -257,16 +265,23 @@ pub struct HookSetArgs {
 pub enum WatchAction {
     /// Register a completion join watcher on one or more task IDs
     Add(WatchAddArgs),
-    /// List active (or --all) watchers
+    /// List active/pending/failed (or --all) watchers
     List {
         #[arg(long)]
         all: bool,
         #[arg(long)]
         json: bool,
     },
-    /// Cancel an active watcher
+    /// Cancel an active/pending watcher
     Cancel {
         watch_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Retry failed or stale-lease webhook deliveries
+    Retry {
+        /// Optional specific watch ID to retry (retries all eligible watches if omitted)
+        watch_id: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -313,6 +328,8 @@ struct HookStdinJson {
     encoding: Option<String>,
     #[serde(default)]
     ttl_days: Option<u32>,
+    #[serde(default)]
+    overwrite: bool,
 }
 
 pub fn run(cli: Cli) -> Result<i32> {
@@ -546,6 +563,24 @@ fn cmd_history(ctx: &AppContext, limit_raw: Option<&str>) -> Result<i32> {
         }
     };
 
+    // [P1-7] Match `tail -n 0`: exit immediately with empty output.
+    if limit == 0 {
+        return Ok(0);
+    }
+
+    // [P1-7] When T3_JOB_HISTORY_FILE / RACING_JOB_HISTORY_FILE is explicitly overridden,
+    // read that JSONL file directly with O_NOFOLLOW + regular-file + tail cap.
+    if ctx.paths.history_path_overridden {
+        if !ctx.paths.history_path.exists() {
+            println!("No job history yet ({})", ctx.paths.history_path.display());
+            return Ok(0);
+        }
+        for line in read_secure_tail_lines(&ctx.paths.history_path, limit)? {
+            println!("{line}");
+        }
+        return Ok(0);
+    }
+
     if ctx.paths.db_path.exists() {
         let store = ctx.open_store()?;
         let rows = store.read_history(limit)?;
@@ -562,10 +597,7 @@ fn cmd_history(ctx: &AppContext, limit_raw: Option<&str>) -> Result<i32> {
         return Ok(0);
     }
 
-    let content = std::fs::read_to_string(&ctx.paths.history_path)?;
-    let lines: Vec<&str> = content.lines().collect();
-    let start = lines.len().saturating_sub(limit);
-    for line in &lines[start..] {
+    for line in read_secure_tail_lines(&ctx.paths.history_path, limit)? {
         println!("{line}");
     }
     Ok(0)
@@ -592,15 +624,17 @@ fn cmd_hook(ctx: &AppContext, action: HookAction) -> Result<i32> {
 
             let secret_from_file = match &args.secret_file {
                 Some(path) => {
-                    let s = read_regular_file_utf8(path, MAX_STDIN_SECRET_BYTES)?;
-                    Some(SecretString::new(
-                        s.trim_end_matches(['\r', '\n']).to_string(),
-                    ))
+                    let s = read_secret_file_utf8(path, MAX_STDIN_SECRET_BYTES)?;
+                    let trimmed = s.trim_end_matches(['\r', '\n']).to_string();
+                    if trimmed.is_empty() {
+                        bail!("secret file {} is empty", path.display());
+                    }
+                    Some(SecretString::new(trimmed))
                 }
                 None => None,
             };
 
-            let (url, secret, header, prefix, encoding, ttl_days) = if args.json_stdin {
+            let (url, secret, header, prefix, encoding, ttl_days, overwrite) = if args.json_stdin {
                 let parsed: HookStdinJson = serde_json::from_str(&stdin_buf)
                     .map_err(|_| anyhow::anyhow!("failed to parse JSON object from stdin"))?;
                 let enc = match args.encoding.as_deref().or(parsed.encoding.as_deref()) {
@@ -614,6 +648,7 @@ fn cmd_hook(ctx: &AppContext, action: HookAction) -> Result<i32> {
                     args.prefix.or(parsed.prefix),
                     enc,
                     args.ttl_days.or(parsed.ttl_days),
+                    args.overwrite || parsed.overwrite,
                 )
             } else {
                 let enc = match args.encoding.as_deref() {
@@ -627,6 +662,7 @@ fn cmd_hook(ctx: &AppContext, action: HookAction) -> Result<i32> {
                     args.prefix,
                     enc,
                     args.ttl_days,
+                    args.overwrite,
                 )
             };
 
@@ -638,6 +674,7 @@ fn cmd_hook(ctx: &AppContext, action: HookAction) -> Result<i32> {
                 prefix,
                 encoding,
                 ttl_days,
+                overwrite,
             })?;
 
             if args.json {
@@ -761,10 +798,17 @@ fn cmd_watch(ctx: &AppContext, action: WatchAction) -> Result<i32> {
                 println!("No watchers found.");
             } else {
                 for w in watchers {
+                    let delivery = w.delivery_status.as_deref().unwrap_or("-");
+                    let http = w
+                        .last_http_status
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| "-".to_string());
                     println!(
-                        "{}\tstate={}\tmode={}\thook={}\ttasks={:?}\tlabel={}",
+                        "{}\tstate={}\tdelivery={}\thttp={}\tmode={}\thook={}\ttasks={:?}\tlabel={}",
                         w.id,
                         w.state,
+                        delivery,
+                        http,
                         w.mode.as_str(),
                         w.hook_alias,
                         w.task_ids,
@@ -788,6 +832,35 @@ fn cmd_watch(ctx: &AppContext, action: WatchAction) -> Result<i32> {
                 println!("watch '{watch_id}' cancelled");
             } else {
                 println!("watch '{watch_id}' not active or not found");
+            }
+            Ok(0)
+        }
+        WatchAction::Retry { watch_id, json } => {
+            let dispatches =
+                retry_failed_dispatches(&mut store, &ctx.webhook, watch_id.as_deref())?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "retried": dispatches.len(),
+                        "dispatches": dispatches,
+                    }))?
+                );
+            } else if dispatches.is_empty() {
+                println!("No failed or expired dispatches to retry.");
+            } else {
+                for d in dispatches {
+                    println!(
+                        "retry dispatch {}: watch={} hook={} delivered={} status={:?} attempts={} err={}",
+                        d.dispatch_id,
+                        d.watch_id,
+                        d.hook_alias,
+                        d.delivered,
+                        d.http_status,
+                        d.attempts,
+                        d.error.as_deref().unwrap_or("-"),
+                    );
+                }
             }
             Ok(0)
         }

@@ -5,12 +5,13 @@ use reqwest::blocking::Client;
 use reqwest::header::{CONTENT_TYPE, HeaderName, HeaderValue, USER_AGENT};
 use reqwest::redirect::Policy;
 
-use crate::security::{sign_payload, validate_header_name, validate_webhook_url};
+use crate::security::{is_loopback_url, sign_payload, validate_header_name, validate_webhook_url};
 use crate::store::HookRecord;
 
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
-pub const MAX_ATTEMPTS: u32 = 3;
+/// 1 initial attempt + up to 3 transient retries (500ms, 2s, 5s default backoff).
+pub const MAX_ATTEMPTS: u32 = 4;
 
 #[derive(Debug, Clone)]
 pub struct DeliveryOutcome {
@@ -21,38 +22,56 @@ pub struct DeliveryOutcome {
 }
 
 pub struct WebhookClient {
-    client: Client,
-    base_backoff: Duration,
+    /// Used for loopback `http://` and loopback `https://` — unconditionally bypasses HTTP(S)_PROXY.
+    loopback_client: Client,
+    /// Used for non-loopback `https://` webhooks.
+    https_client: Client,
+    backoffs: [Duration; 3],
 }
 
 impl WebhookClient {
     pub fn new() -> Self {
-        let base_backoff_ms = std::env::var("T3_JOB_WEBHOOK_RETRY_MS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(200)
-            .min(2000);
-        Self::with_timeouts(
-            DEFAULT_CONNECT_TIMEOUT,
-            DEFAULT_REQUEST_TIMEOUT,
-            Duration::from_millis(base_backoff_ms),
-        )
+        let backoffs = if let Ok(raw) = std::env::var("T3_JOB_WEBHOOK_RETRY_MS")
+            && let Ok(base_ms) = raw.parse::<u64>()
+        {
+            let b = base_ms.min(2000);
+            [
+                Duration::from_millis(b),
+                Duration::from_millis(b.saturating_mul(4)),
+                Duration::from_millis(b.saturating_mul(10)),
+            ]
+        } else {
+            [
+                Duration::from_millis(500),
+                Duration::from_secs(2),
+                Duration::from_secs(5),
+            ]
+        };
+        Self::with_timeouts(DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, backoffs)
     }
 
     pub fn with_timeouts(
         connect_timeout: Duration,
         request_timeout: Duration,
-        base_backoff: Duration,
+        backoffs: [Duration; 3],
     ) -> Self {
-        let client = Client::builder()
+        let loopback_client = Client::builder()
+            .connect_timeout(connect_timeout)
+            .timeout(request_timeout)
+            .redirect(Policy::none())
+            .no_proxy()
+            .build()
+            .expect("failed to construct loopback HTTP client");
+        let https_client = Client::builder()
             .connect_timeout(connect_timeout)
             .timeout(request_timeout)
             .redirect(Policy::none())
             .build()
-            .expect("failed to construct HTTP client");
+            .expect("failed to construct HTTPS client");
         Self {
-            client,
-            base_backoff,
+            loopback_client,
+            https_client,
+            backoffs,
         }
     }
 
@@ -61,6 +80,7 @@ impl WebhookClient {
         hook: &HookRecord,
         event: &str,
         watch_id: &str,
+        dispatch_id: i64,
         body: &[u8],
     ) -> DeliveryOutcome {
         // Re-validate URL right before dispatch (defense-in-depth).
@@ -114,17 +134,25 @@ impl WebhookClient {
             None
         };
 
+        // [P1-1] Always bypass proxy for loopback URLs (including all plaintext http:// URLs).
+        let client = if validated_url.scheme() == "http" || is_loopback_url(&validated_url) {
+            &self.loopback_client
+        } else {
+            &self.https_client
+        };
+
+        let dispatch_id_str = dispatch_id.to_string();
         let mut last_status = None;
         let mut last_error = None;
 
         for attempt in 1..=MAX_ATTEMPTS {
-            let mut req = self
-                .client
+            let mut req = client
                 .post(validated_url.clone())
                 .header(CONTENT_TYPE, "application/json")
                 .header(USER_AGENT, format!("t3-job/{}", env!("CARGO_PKG_VERSION")))
                 .header("X-T3-Job-Event", event)
                 .header("X-T3-Job-Watch-Id", watch_id)
+                .header("X-T3-Job-Dispatch-Id", &dispatch_id_str)
                 .body(body.to_vec());
 
             if let Some((ref name, ref val)) = signature_header {
@@ -169,7 +197,11 @@ impl WebhookClient {
                 }
             }
 
-            let delay = self.base_backoff.saturating_mul(1u32 << (attempt - 1));
+            let delay = self
+                .backoffs
+                .get((attempt - 1) as usize)
+                .copied()
+                .unwrap_or_default();
             if !delay.is_zero() {
                 thread::sleep(delay);
             }

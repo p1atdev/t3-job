@@ -10,11 +10,14 @@ use crate::AppContext;
 use crate::pueue::{SubmitRequest, prepare_pueue_add};
 use crate::security::{SecretString, SignatureEncoding};
 use crate::store::{DEFAULT_LOG_TAIL_LINES, HookUpsertParams, WatchMode};
-use crate::watcher::{WatchSpec, add_watch_and_evaluate};
+use crate::watcher::{WatchSpec, add_watch_and_evaluate, retry_failed_dispatches};
 
+const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
+const MAX_MCP_LINE_BYTES: usize = 1024 * 1024; // 1 MiB per JSON-RPC message
 const MAX_MCP_LOG_LINES: usize = 500;
 const DEFAULT_MCP_LOG_LINES: usize = 50;
+const MIN_MCP_LOG_BYTES: usize = 64;
 const MAX_MCP_LOG_BYTES: usize = 65_536;
 const DEFAULT_MCP_LOG_BYTES: usize = 16_384;
 
@@ -26,18 +29,81 @@ pub fn run_stdio_server(ctx: &AppContext) -> Result<()> {
     serve_io(ctx, &mut reader, &mut writer)
 }
 
+enum LineRead {
+    Eof,
+    Line(String),
+    TooLong,
+}
+
+/// Reads a single newline-delimited frame bounded to `max_bytes` to prevent OOM.
+/// If a line exceeds `max_bytes`, drains the remainder of that line until `\n` or EOF.
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<LineRead> {
+    let mut buf = Vec::new();
+    let mut exceeded = false;
+    loop {
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            if exceeded {
+                return Ok(LineRead::TooLong);
+            }
+            if buf.is_empty() {
+                return Ok(LineRead::Eof);
+            }
+            let s = String::from_utf8_lossy(&buf).into_owned();
+            return Ok(LineRead::Line(s));
+        }
+
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            let chunk = &avail[..=pos];
+            if !exceeded {
+                if buf.len() + chunk.len() > max_bytes {
+                    exceeded = true;
+                    buf.clear();
+                } else {
+                    buf.extend_from_slice(chunk);
+                }
+            }
+            reader.consume(pos + 1);
+            if exceeded {
+                return Ok(LineRead::TooLong);
+            }
+            let s = String::from_utf8_lossy(&buf).into_owned();
+            return Ok(LineRead::Line(s));
+        } else {
+            let len = avail.len();
+            if !exceeded {
+                if buf.len() + len > max_bytes {
+                    exceeded = true;
+                    buf.clear();
+                } else {
+                    buf.extend_from_slice(avail);
+                }
+            }
+            reader.consume(len);
+        }
+    }
+}
+
 pub fn serve_io<R: BufRead, W: Write>(
     ctx: &AppContext,
     reader: &mut R,
     writer: &mut W,
 ) -> Result<()> {
-    let mut line = String::new();
     loop {
-        line.clear();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 {
-            break;
-        }
+        let line = match read_bounded_line(reader, MAX_MCP_LINE_BYTES)? {
+            LineRead::Eof => break,
+            LineRead::TooLong => {
+                let resp = jsonrpc_error(
+                    Value::Null,
+                    -32600,
+                    "invalid request: message exceeds 1 MiB line limit",
+                );
+                write_json_line(writer, &resp)?;
+                continue;
+            }
+            LineRead::Line(l) => l,
+        };
+
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -67,30 +133,43 @@ fn write_json_line<W: Write>(writer: &mut W, val: &Value) -> Result<()> {
 }
 
 fn handle_message(ctx: &AppContext, msg: &Value) -> Option<Value> {
-    let id = msg.get("id").cloned();
-    let Some(method) = msg.get("method").and_then(Value::as_str) else {
-        // Ignore responses or malformed notifications without id.
-        return id.map(|req_id| jsonrpc_error(req_id, -32600, "invalid request: missing method"));
+    // [P2-3] Non-object JSON values must receive JSON-RPC -32600 Invalid Request.
+    let Some(obj) = msg.as_object() else {
+        return Some(jsonrpc_error(
+            Value::Null,
+            -32600,
+            "invalid request: expected JSON object",
+        ));
+    };
+
+    let id = obj.get("id").cloned();
+    let Some(method) = obj.get("method").and_then(Value::as_str) else {
+        return Some(jsonrpc_error(
+            id.unwrap_or(Value::Null),
+            -32600,
+            "invalid request: missing method",
+        ));
     };
 
     // Notifications (no id) must not receive a JSON-RPC response.
     let req_id = id?;
 
-    let params = msg
+    let params = obj
         .get("params")
         .cloned()
         .unwrap_or(Value::Object(Default::default()));
 
     let resp = match method {
         "initialize" => {
-            let protocol_version = params
+            let negotiated = params
                 .get("protocolVersion")
                 .and_then(Value::as_str)
+                .filter(|v| SUPPORTED_PROTOCOL_VERSIONS.contains(v))
                 .unwrap_or(DEFAULT_PROTOCOL_VERSION);
             jsonrpc_ok(
                 req_id,
                 json!({
-                    "protocolVersion": protocol_version,
+                    "protocolVersion": negotiated,
                     "capabilities": {
                         "tools": {}
                     },
@@ -98,7 +177,7 @@ fn handle_message(ctx: &AppContext, msg: &Value) -> Option<Value> {
                         "name": "t3-job",
                         "version": env!("CARGO_PKG_VERSION")
                     },
-                    "instructions": "Project-agnostic Pueue job manager. Register a T3 webhook once via job_bind_hook, submit heavy jobs with job_submit (optionally binding hook_alias), then end your turn so the webhook automatically wakes the thread on completion or fail-fast failure."
+                    "instructions": "Project-agnostic Pueue job manager. Register a thread-specific T3 webhook alias (e.g. 'thread-<short-id>') once via job_bind_hook, submit heavy jobs with job_submit (optionally binding hook_alias), then end your turn so the webhook automatically wakes the thread on completion or fail-fast failure."
                 }),
             )
         }
@@ -151,6 +230,7 @@ fn handle_tools_call(ctx: &AppContext, req_id: Value, params: &Value) -> Value {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct JobSpecInput {
     command: Vec<String>,
     #[serde(default)]
@@ -178,6 +258,7 @@ struct JobSpecInput {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct JobSubmitInput {
     #[serde(default)]
     jobs: Option<Vec<JobSpecInput>>,
@@ -306,8 +387,18 @@ fn tool_job_submit(ctx: &AppContext, args: Value) -> Result<Value> {
 
     let mut submitted = Vec::with_capacity(prepared_list.len());
     let mut task_ids = Vec::with_capacity(prepared_list.len());
-    for (spec, prepared) in specs.iter().zip(prepared_list.iter()) {
-        let id = ctx.pueue.add(prepared)?;
+    for (idx, (spec, prepared)) in specs.iter().zip(prepared_list.iter()).enumerate() {
+        let id = match ctx.pueue.add(prepared) {
+            Ok(id) => id,
+            Err(err) => {
+                if task_ids.is_empty() {
+                    return Err(err);
+                }
+                bail!(
+                    "batch submission failed at job index {idx}: {err} (already submitted task_ids: {task_ids:?})"
+                );
+            }
+        };
         task_ids.push(id);
         submitted.push(json!({
             "task_id": id,
@@ -327,7 +418,7 @@ fn tool_job_submit(ctx: &AppContext, args: Value) -> Result<Value> {
             }
         });
         let lines = input.log_tail_lines.unwrap_or(DEFAULT_LOG_TAIL_LINES);
-        Some(add_watch_and_evaluate(
+        let res = add_watch_and_evaluate(
             &mut store,
             &ctx.pueue,
             &ctx.webhook,
@@ -338,7 +429,13 @@ fn tool_job_submit(ctx: &AppContext, args: Value) -> Result<Value> {
                 label,
                 log_tail_lines: lines,
             },
-        )?)
+        )
+        .map_err(|err| {
+            anyhow::anyhow!(
+                "watcher registration failed after enqueuing tasks: {err} (already submitted task_ids: {task_ids:?})"
+            )
+        })?;
+        Some(res)
     } else {
         None
     };
@@ -351,6 +448,7 @@ fn tool_job_submit(ctx: &AppContext, args: Value) -> Result<Value> {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct JobBindHookInput {
     alias: String,
     #[serde(alias = "url")]
@@ -365,6 +463,8 @@ struct JobBindHookInput {
     encoding: Option<String>,
     #[serde(default)]
     ttl_days: Option<u32>,
+    #[serde(default)]
+    overwrite: bool,
 }
 
 fn tool_job_bind_hook(ctx: &AppContext, args: Value) -> Result<Value> {
@@ -382,11 +482,13 @@ fn tool_job_bind_hook(ctx: &AppContext, args: Value) -> Result<Value> {
         prefix: input.prefix,
         encoding,
         ttl_days: input.ttl_days,
+        overwrite: input.overwrite,
     })?;
     Ok(serde_json::to_value(info)?)
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct JobWatchInput {
     action: String,
     #[serde(default)]
@@ -444,11 +546,22 @@ fn tool_job_watch(ctx: &AppContext, args: Value) -> Result<Value> {
             let cancelled = store.cancel_watcher(&wid)?;
             Ok(json!({ "watch_id": wid, "cancelled": cancelled }))
         }
-        other => bail!("invalid job_watch action '{other}' (expected: add, list, or cancel)"),
+        "retry" => {
+            let dispatches =
+                retry_failed_dispatches(&mut store, &ctx.webhook, input.watch_id.as_deref())?;
+            Ok(json!({
+                "retried": dispatches.len(),
+                "dispatches": dispatches,
+            }))
+        }
+        other => {
+            bail!("invalid job_watch action '{other}' (expected: add, list, cancel, or retry)")
+        }
     }
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct JobStatusInput {
     #[serde(default)]
     group: Option<String>,
@@ -517,6 +630,7 @@ fn tool_job_status(ctx: &AppContext, args: Value) -> Result<Value> {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct JobLogInput {
     task_id: u64,
     #[serde(default)]
@@ -527,26 +641,33 @@ struct JobLogInput {
 
 fn tool_job_log(ctx: &AppContext, args: Value) -> Result<Value> {
     let input: JobLogInput = serde_json::from_value(args)?;
-    let lines = input
-        .lines
-        .unwrap_or(DEFAULT_MCP_LOG_LINES)
-        .min(MAX_MCP_LOG_LINES);
-    let max_bytes = input
-        .max_bytes
-        .unwrap_or(DEFAULT_MCP_LOG_BYTES)
-        .min(MAX_MCP_LOG_BYTES);
+    let raw_lines = input.lines.unwrap_or(DEFAULT_MCP_LOG_LINES);
+    if raw_lines == 0 {
+        bail!("`lines` must be >= 1");
+    }
+    let lines = raw_lines.min(MAX_MCP_LOG_LINES);
 
-    let (log, truncated) = ctx.pueue.task_log_tail(input.task_id, lines, max_bytes)?;
+    let raw_max_bytes = input.max_bytes.unwrap_or(DEFAULT_MCP_LOG_BYTES);
+    if raw_max_bytes < MIN_MCP_LOG_BYTES {
+        bail!("`max_bytes` must be >= {MIN_MCP_LOG_BYTES}");
+    }
+    let max_bytes = raw_max_bytes.min(MAX_MCP_LOG_BYTES);
+
+    let res = ctx.pueue.task_log_tail(input.task_id, lines, max_bytes)?;
+    if !res.found {
+        bail!("task {} not found in pueue logs", input.task_id);
+    }
     Ok(json!({
         "task_id": input.task_id,
         "lines_limit": lines,
         "max_bytes": max_bytes,
-        "truncated": truncated,
-        "log": log,
+        "truncated": res.truncated,
+        "log": res.log,
     }))
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct JobCancelInput {
     #[serde(default)]
     task_ids: Vec<u64>,
@@ -599,6 +720,7 @@ fn tool_definitions() -> Value {
             "description": "Enqueue one or more commands into pueue with group/lock/GPU guards, optionally binding a completion watcher to a registered webhook hook alias.",
             "inputSchema": {
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
                     "command": {
                         "type": "array",
@@ -610,6 +732,7 @@ fn tool_definitions() -> Value {
                         "description": "Batch of job specs to submit together (mutually exclusive with `command`).",
                         "items": {
                             "type": "object",
+                            "additionalProperties": false,
                             "properties": {
                                 "command": { "type": "array", "items": { "type": "string" } },
                                 "group": { "type": "string" },
@@ -648,28 +771,31 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "job_bind_hook",
-            "description": "Register or update a T3 Code webhook URL (from schedule_task(type:'webhook', bindToCurrentThread:true)) under a reusable alias in local 0600 SQLite state.",
+            "description": "Register or update a T3 Code webhook URL (returned on creation by schedule_task(type:'webhook', bindToCurrentThread:true) with T3 Connect enabled) under a thread-specific alias (e.g. 'thread-<short-id>') in local 0600 SQLite state. Refuses overwriting a different URL while active watchers use the alias unless overwrite=true.",
             "inputSchema": {
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
-                    "alias": { "type": "string", "description": "Reusable alias name (e.g. 'thread-main')." },
+                    "alias": { "type": "string", "description": "Thread-specific reusable alias name (e.g. 'thread-74c4c7')." },
                     "webhook_url": { "type": "string", "description": "Webhook URL (must be https:// or loopback http://127.0.0.1|localhost|[::1])." },
-                    "secret": { "type": "string", "description": "Optional HMAC-SHA256 signing secret." },
+                    "secret": { "type": "string", "description": "Optional non-empty HMAC-SHA256 signing secret." },
                     "header": { "type": "string", "description": "Signature header name (default: X-T3-Job-Signature)." },
                     "prefix": { "type": "string", "description": "Signature prefix (default: sha256=)." },
                     "encoding": { "type": "string", "enum": ["hex", "base64"] },
-                    "ttl_days": { "type": "integer", "minimum": 0, "description": "Expiration TTL in days (default: 30; 0 for no expiry)." }
+                    "ttl_days": { "type": "integer", "minimum": 0, "description": "Expiration TTL in days (default: 30; 0 for no expiry)." },
+                    "overwrite": { "type": "boolean", "description": "Allow replacing a different URL even while active watchers use this alias." }
                 },
                 "required": ["alias", "webhook_url"]
             }
         },
         {
             "name": "job_watch",
-            "description": "Manage completion join watchers: add a watch on task IDs, list watchers, or cancel a watch.",
+            "description": "Manage completion join watchers: add a watch on existing task IDs, list watchers (with delivery_status), cancel a watch, or retry failed/stale deliveries.",
             "inputSchema": {
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
-                    "action": { "type": "string", "enum": ["add", "list", "cancel"] },
+                    "action": { "type": "string", "enum": ["add", "list", "cancel", "retry"] },
                     "task_ids": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
                     "hook_alias": { "type": "string" },
                     "mode": { "type": "string", "enum": ["all-or-fail", "all", "each"] },
@@ -686,6 +812,7 @@ fn tool_definitions() -> Value {
             "description": "Query pueue queue groups and tasks, optionally filtered by group or task IDs.",
             "inputSchema": {
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
                     "group": { "type": "string" },
                     "task_ids": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
@@ -695,9 +822,10 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "job_log",
-            "description": "Fetch the trailing log output of a pueue task with line and byte caps.",
+            "description": "Fetch the trailing log output of an existing pueue task with line (1..=500) and byte (64..=65536) caps.",
             "inputSchema": {
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
                     "task_id": { "type": "integer", "minimum": 0 },
                     "lines": { "type": "integer", "minimum": 1, "maximum": 500 },
@@ -711,6 +839,7 @@ fn tool_definitions() -> Value {
             "description": "Kill pueue task(s) and/or cancel a watcher or remove a registered hook alias.",
             "inputSchema": {
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
                     "task_ids": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
                     "watch_id": { "type": "string" },

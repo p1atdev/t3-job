@@ -1,13 +1,16 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
-/// Ensures a directory (and missing parents) exists, rejects symlinks on the target,
-/// and enforces 0700 permissions on the target directory.
+pub const MAX_CONFIG_BYTES: usize = 1024 * 1024; // 1 MiB
+pub const MAX_HISTORY_READ_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
+
+/// Ensures a state directory exists, rejects symlinks on the target,
+/// and enforces 0700 permissions ONLY on the target directory itself.
 pub fn ensure_secure_dir(dir: &Path) -> Result<()> {
     if let Ok(meta) = fs::symlink_metadata(dir) {
         if meta.file_type().is_symlink() {
@@ -27,7 +30,6 @@ pub fn ensure_secure_dir(dir: &Path) -> Result<()> {
         return Ok(());
     }
 
-    // Create missing parent directories first, then the final directory atomically.
     if let Some(parent) = dir.parent()
         && !parent.as_os_str().is_empty()
         && !parent.exists()
@@ -57,22 +59,34 @@ pub fn ensure_secure_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Ensures parent directory of an arbitrary file path exists WITHOUT mutating
+/// permissions of existing directories (e.g. `/tmp` or `$PWD`).
+pub fn ensure_parent_dir_exists(path: &Path) -> Result<()> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    if parent.as_os_str().is_empty() || parent.exists() {
+        return Ok(());
+    }
+    fs::create_dir_all(parent)
+        .with_context(|| format!("failed to create parent directory {}", parent.display()))?;
+    Ok(())
+}
+
 /// Checks an existing path (if present) is neither a symlink nor a non-regular file.
 /// If it exists, enforces 0600 permissions via O_NOFOLLOW + fstat + fchmod.
 pub fn ensure_regular_file_0600(path: &Path, create: bool) -> Result<()> {
     if !create && fs::symlink_metadata(path).is_err() {
         return Ok(());
     }
-    if let Some(parent) = path.parent() {
-        ensure_secure_dir(parent)?;
-    }
+    ensure_parent_dir_exists(path)?;
 
     let mut opts = OpenOptions::new();
     opts.read(true)
         .write(true)
         .create(create)
         .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
 
     let file = opts
         .open(path)
@@ -82,7 +96,7 @@ pub fn ensure_regular_file_0600(path: &Path, create: bool) -> Result<()> {
     Ok(())
 }
 
-/// Rejects symlink or non-regular file for an optional sidecar file (e.g. SQLite -wal / -shm).
+/// Rejects symlink or non-regular file for an optional sidecar file (e.g. SQLite -wal/-shm/-journal).
 pub fn verify_optional_regular_0600(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
@@ -95,7 +109,7 @@ pub fn verify_optional_regular_0600(path: &Path) -> Result<()> {
             let file = OpenOptions::new()
                 .read(true)
                 .write(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
                 .open(path)
                 .with_context(|| format!("refusing to open {}", path.display()))?;
             verify_regular_and_chmod_0600(&file, path)?;
@@ -107,16 +121,15 @@ pub fn verify_optional_regular_0600(path: &Path) -> Result<()> {
 }
 
 /// Appends raw bytes to a 0600 regular file with O_NOFOLLOW (rejects symlinks and FIFOs).
+/// Does NOT chmod existing parent directories.
 pub fn append_secure_file(path: &Path, bytes: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        ensure_secure_dir(parent)?;
-    }
+    ensure_parent_dir_exists(path)?;
 
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
         .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
         .open(path)
         .with_context(|| format!("refusing to open {} for append", path.display()))?;
 
@@ -126,15 +139,55 @@ pub fn append_secure_file(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Reads a secret or config file safely with O_NOFOLLOW and regular-file verification.
-pub fn read_regular_file_utf8(path: &Path, max_bytes: usize) -> Result<String> {
+/// Reads a config file safely: rejects FIFOs/non-regular files and enforces a byte cap.
+pub fn read_config_file_utf8(path: &Path) -> Result<String> {
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .with_context(|| format!("failed to open config {}", path.display()))?;
+
+    let meta = file
+        .metadata()
+        .with_context(|| format!("failed to fstat config {}", path.display()))?;
+    if !meta.file_type().is_file() {
+        bail!(
+            "refusing to read non-regular config file: {}",
+            path.display()
+        );
+    }
+    if meta.size() as usize > MAX_CONFIG_BYTES {
+        bail!(
+            "config file {} exceeds maximum allowed size of {} bytes",
+            path.display(),
+            MAX_CONFIG_BYTES
+        );
+    }
+
+    let mut buf = String::new();
+    file.take((MAX_CONFIG_BYTES + 1) as u64)
+        .read_to_string(&mut buf)
+        .with_context(|| format!("failed to read UTF-8 config {}", path.display()))?;
+    if buf.len() > MAX_CONFIG_BYTES {
+        bail!(
+            "config file {} exceeds maximum allowed size of {} bytes",
+            path.display(),
+            MAX_CONFIG_BYTES
+        );
+    }
+    Ok(buf)
+}
+
+/// Reads a secret file safely with O_NOFOLLOW, regular-file verification,
+/// strict 0600-or-tighter permissions check (`mode & 0o077 == 0`), and byte limit.
+pub fn read_secret_file_utf8(path: &Path, max_bytes: usize) -> Result<String> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
         .open(path)
         .with_context(|| {
             format!(
-                "refusing to read {} (symlink or inaccessible)",
+                "refusing to read secret file {} (symlink or inaccessible)",
                 path.display()
             )
         })?;
@@ -143,11 +196,22 @@ pub fn read_regular_file_utf8(path: &Path, max_bytes: usize) -> Result<String> {
         .metadata()
         .with_context(|| format!("failed to fstat {}", path.display()))?;
     if !meta.file_type().is_file() {
-        bail!("refusing to read non-regular file: {}", path.display());
+        bail!(
+            "refusing to read non-regular secret file: {}",
+            path.display()
+        );
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    if mode & 0o077 != 0 {
+        bail!(
+            "refusing to read secret file {} with permissive mode {:04o} (run `chmod 0600`)",
+            path.display(),
+            mode
+        );
     }
     if meta.size() as usize > max_bytes {
         bail!(
-            "file {} exceeds maximum allowed size of {} bytes",
+            "secret file {} exceeds maximum allowed size of {} bytes",
             path.display(),
             max_bytes
         );
@@ -159,12 +223,60 @@ pub fn read_regular_file_utf8(path: &Path, max_bytes: usize) -> Result<String> {
         .with_context(|| format!("failed to read UTF-8 from {}", path.display()))?;
     if buf.len() > max_bytes {
         bail!(
-            "file {} exceeds maximum allowed size of {} bytes",
+            "secret file {} exceeds maximum allowed size of {} bytes",
             path.display(),
             max_bytes
         );
     }
     Ok(buf)
+}
+
+/// Reads the last `limit` lines from a regular non-symlink history file, bounded to `MAX_HISTORY_READ_BYTES`
+/// from the end of the file to prevent OOM and FIFO hangs.
+pub fn read_secure_tail_lines(path: &Path, limit: usize) -> Result<Vec<String>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .with_context(|| {
+            format!(
+                "refusing to open history file {} (symlink or inaccessible)",
+                path.display()
+            )
+        })?;
+
+    let meta = file
+        .metadata()
+        .with_context(|| format!("failed to fstat {}", path.display()))?;
+    if !meta.file_type().is_file() {
+        bail!(
+            "refusing to read non-regular history file: {}",
+            path.display()
+        );
+    }
+
+    let file_len = meta.size();
+    let cap = MAX_HISTORY_READ_BYTES as u64;
+    let partial_start = file_len > cap;
+    if partial_start {
+        file.seek(SeekFrom::End(-(cap as i64)))
+            .with_context(|| format!("failed to seek {}", path.display()))?;
+    }
+
+    let mut raw = Vec::new();
+    file.take(cap)
+        .read_to_end(&mut raw)
+        .with_context(|| format!("failed to read {}", path.display()))?;
+    let mut text = String::from_utf8_lossy(&raw).into_owned();
+    if partial_start && let Some(nl) = text.find('\n') {
+        text.drain(..=nl);
+    }
+    let lines: Vec<String> = text.lines().map(String::from).collect();
+    let start = lines.len().saturating_sub(limit);
+    Ok(lines[start..].to_vec())
 }
 
 fn verify_regular_and_chmod_0600(file: &File, path: &Path) -> Result<()> {
