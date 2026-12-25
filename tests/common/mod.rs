@@ -1,0 +1,327 @@
+#![allow(dead_code)]
+
+use std::collections::{BTreeMap, VecDeque};
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+
+use serde_json::{Value, json};
+
+pub fn t3_job_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_t3-job"))
+}
+
+pub fn create_capture_pueue(dir: &Path) -> (PathBuf, PathBuf) {
+    let captured = dir.join("captured_argv.json");
+    let bin = dir.join("fake-capture-pueue");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, sys
+with open({captured:?}, "w", encoding="utf-8") as fh:
+    json.dump(sys.argv[1:], fh)
+print("42")
+"#,
+        captured = captured.to_string_lossy()
+    );
+    fs::write(&bin, script).unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    (bin, captured)
+}
+
+pub struct StatefulMockPueue {
+    pub bin_path: PathBuf,
+    state_file: PathBuf,
+}
+
+impl StatefulMockPueue {
+    pub fn set_task(&self, id: u64, task_json: Value) {
+        let mut data: Value =
+            serde_json::from_str(&fs::read_to_string(&self.state_file).unwrap()).unwrap();
+        data["tasks"]
+            .as_object_mut()
+            .unwrap()
+            .insert(id.to_string(), task_json);
+        fs::write(
+            &self.state_file,
+            serde_json::to_string_pretty(&data).unwrap(),
+        )
+        .unwrap();
+    }
+
+    pub fn set_log(&self, id: u64, log: &str) {
+        let mut data: Value =
+            serde_json::from_str(&fs::read_to_string(&self.state_file).unwrap()).unwrap();
+        data["logs"]
+            .as_object_mut()
+            .unwrap()
+            .insert(id.to_string(), Value::String(log.to_string()));
+        fs::write(
+            &self.state_file,
+            serde_json::to_string_pretty(&data).unwrap(),
+        )
+        .unwrap();
+    }
+
+    pub fn killed_ids(&self) -> Vec<u64> {
+        let data: Value =
+            serde_json::from_str(&fs::read_to_string(&self.state_file).unwrap()).unwrap();
+        data["killed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_u64)
+            .collect()
+    }
+}
+
+pub fn create_stateful_pueue(
+    dir: &Path,
+    initial_tasks: &BTreeMap<u64, Value>,
+    initial_logs: &BTreeMap<u64, String>,
+) -> StatefulMockPueue {
+    let state_file = dir.join("mock_pueue_state.json");
+    let mut tasks_map = serde_json::Map::new();
+    for (id, v) in initial_tasks {
+        tasks_map.insert(id.to_string(), v.clone());
+    }
+    let mut logs_map = serde_json::Map::new();
+    for (id, v) in initial_logs {
+        logs_map.insert(id.to_string(), Value::String(v.clone()));
+    }
+    let state = json!({
+        "next_id": 100,
+        "groups": {
+            "default": { "status": "Running", "parallel_tasks": 1 },
+            "gpu": { "status": "Running", "parallel_tasks": 1 },
+            "cpu-heavy": { "status": "Running", "parallel_tasks": 1 },
+            "cpu-light": { "status": "Running", "parallel_tasks": 2 }
+        },
+        "tasks": tasks_map,
+        "logs": logs_map,
+        "killed": []
+    });
+    fs::write(&state_file, serde_json::to_string_pretty(&state).unwrap()).unwrap();
+
+    let bin_path = dir.join("fake-stateful-pueue");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import fcntl, json, sys
+
+STATE = {state:?}
+args = sys.argv[1:]
+
+with open(STATE, "r+", encoding="utf-8") as fh:
+    fcntl.flock(fh, fcntl.LOCK_EX)
+    data = json.load(fh)
+
+    if args[:2] == ["status", "--json"]:
+        print(json.dumps({{"groups": data["groups"], "tasks": data["tasks"]}}))
+    elif args[:1] == ["add"]:
+        tid = data["next_id"]
+        data["next_id"] = tid + 1
+        group = "default"
+        label = None
+        cwd = "/"
+        i = 1
+        cmd = ""
+        while i < len(args):
+            if args[i] == "-g":
+                group = args[i+1]; i += 2
+            elif args[i] == "-l":
+                label = args[i+1]; i += 2
+            elif args[i] == "-w":
+                cwd = args[i+1]; i += 2
+            elif args[i] == "--":
+                cmd = args[i+1] if i+1 < len(args) else ""
+                break
+            else:
+                i += 1
+        data["tasks"][str(tid)] = {{
+            "id": tid,
+            "group": group,
+            "label": label,
+            "path": cwd,
+            "original_command": cmd,
+            "status": "Queued",
+        }}
+        fh.seek(0); fh.truncate(); json.dump(data, fh)
+        print(str(tid))
+    elif args[:1] == ["log"]:
+        tid = args[-1]
+        log_text = data["logs"].get(tid, "")
+        if "--json" in args:
+            print(json.dumps({{tid: {{"task": data["tasks"].get(tid, {{}}), "output": log_text}}}}))
+        else:
+            print(log_text)
+    elif args[:1] == ["kill"]:
+        for tok in args[1:]:
+            if tok.isdigit():
+                tid = int(tok)
+                data["killed"].append(tid)
+                if tok in data["tasks"]:
+                    data["tasks"][tok]["status"] = {{"Done": {{"result": "Killed"}}}}
+        fh.seek(0); fh.truncate(); json.dump(data, fh)
+        print("killed")
+    elif args == ["group", "--json"]:
+        print(json.dumps({{"groups": data["groups"]}}))
+    elif args == ["group"]:
+        print("ok")
+    else:
+        print("ok")
+"#,
+        state = state_file.to_string_lossy()
+    );
+    fs::write(&bin_path, script).unwrap();
+    fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+    StatefulMockPueue {
+        bin_path,
+        state_file,
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RecordedRequest {
+    pub method: String,
+    pub path: String,
+    pub headers: BTreeMap<String, String>,
+    pub body: Vec<u8>,
+}
+
+pub struct MockHttpServer {
+    addr: String,
+    received: Arc<Mutex<Vec<RecordedRequest>>>,
+    statuses: Arc<Mutex<VecDeque<u16>>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl MockHttpServer {
+    pub fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let statuses = Arc::new(Mutex::new(VecDeque::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let r_clone = Arc::clone(&received);
+        let s_clone = Arc::clone(&statuses);
+        let stop_clone = Arc::clone(&stop);
+
+        let handle = thread::spawn(move || {
+            while !stop_clone.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        if let Some(req) = read_http_request(&mut stream) {
+                            r_clone.lock().unwrap().push(req);
+                            let code = s_clone.lock().unwrap().pop_front().unwrap_or(200);
+                            let reason = match code {
+                                200 => "OK",
+                                401 => "Unauthorized",
+                                429 => "Too Many Requests",
+                                503 => "Service Unavailable",
+                                _ => "Status",
+                            };
+                            let resp = format!(
+                                "HTTP/1.1 {code} {reason}\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.flush();
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Self {
+            addr,
+            received,
+            statuses,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    pub fn base_url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    pub fn received(&self) -> Vec<RecordedRequest> {
+        self.received.lock().unwrap().clone()
+    }
+
+    pub fn clear(&self) {
+        self.received.lock().unwrap().clear();
+    }
+
+    pub fn queue_statuses(&self, codes: &[u16]) {
+        let mut q = self.statuses.lock().unwrap();
+        for &c in codes {
+            q.push_back(c);
+        }
+    }
+}
+
+impl Drop for MockHttpServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn read_http_request(stream: &mut std::net::TcpStream) -> Option<RecordedRequest> {
+    let mut reader = BufReader::new(stream);
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line).ok()? == 0 {
+        return None;
+    }
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next()?.to_string();
+    let path = parts.next()?.to_string();
+
+    let mut headers = BTreeMap::new();
+    let mut content_len = 0usize;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).ok()? == 0 {
+            break;
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_string();
+            if key == "content-length" {
+                content_len = val.parse().unwrap_or(0);
+            }
+            headers.insert(key, val);
+        }
+    }
+
+    let mut body = vec![0u8; content_len];
+    if content_len > 0 {
+        reader.read_exact(&mut body).ok()?;
+    }
+
+    Some(RecordedRequest {
+        method,
+        path,
+        headers,
+        body,
+    })
+}

@@ -1,0 +1,304 @@
+use std::collections::BTreeMap;
+
+use anyhow::Result;
+use chrono::Utc;
+use serde::Serialize;
+
+use crate::pueue::{DoneResult, PueueClient, PueueTaskInfo, TaskLifecycle};
+use crate::store::{
+    ClaimedDispatch, HistoryRecord, MAX_LOG_TAIL_LINES, StateStore, WatchMode, WatcherRecord,
+};
+use crate::webhook::{DeliveryOutcome, WebhookClient};
+
+pub const MAX_FAILED_LOG_BYTES: usize = 8192;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WebhookPayload {
+    pub event: String,
+    pub watch_id: String,
+    pub label: Option<String>,
+    pub mode: WatchMode,
+    pub outcome: String,
+    pub triggered_by_task_id: Option<u64>,
+    pub fired_at: String,
+    pub summary: WebhookSummary,
+    pub tasks: Vec<WebhookTaskEntry>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WebhookSummary {
+    pub total: usize,
+    pub succeeded: usize,
+    pub failed: usize,
+    pub pending: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WebhookTaskEntry {
+    pub id: u64,
+    pub group: Option<String>,
+    pub label: Option<String>,
+    pub status: String,
+    pub exit_code: Option<i32>,
+    pub duration_secs: Option<f64>,
+    pub path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spawn_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub log_tail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WatchAddResult {
+    pub watcher: WatcherRecord,
+    pub immediate_dispatches: Vec<DispatchSummary>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DispatchSummary {
+    pub dispatch_id: i64,
+    pub watch_id: String,
+    pub hook_alias: String,
+    pub event: String,
+    pub outcome: String,
+    pub delivered: bool,
+    pub http_status: Option<u16>,
+    pub attempts: u32,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct WatchSpec<'a> {
+    pub hook_alias: &'a str,
+    pub task_ids: &'a [u64],
+    pub mode: WatchMode,
+    pub label: Option<String>,
+    pub log_tail_lines: u32,
+}
+
+/// Registers a watcher and immediately checks `pueue status --json` so short-lived
+/// or already-completed tasks are never missed (zero race window).
+pub fn add_watch_and_evaluate(
+    store: &mut StateStore,
+    pueue: &PueueClient,
+    webhook: &WebhookClient,
+    spec: WatchSpec<'_>,
+) -> Result<WatchAddResult> {
+    let watcher = store.create_watcher(
+        spec.hook_alias,
+        spec.task_ids,
+        spec.mode,
+        spec.label,
+        spec.log_tail_lines,
+    )?;
+
+    let live_tasks = match pueue.status_json() {
+        Ok(status) => status.tasks,
+        Err(_) => BTreeMap::new(),
+    };
+
+    let claimed = store.claim_triggered_dispatches(&live_tasks, Some(&watcher.id), None)?;
+    let immediate_dispatches = execute_dispatches(store, pueue, webhook, claimed);
+
+    // Re-read watcher so returned state reflects whether it already fired.
+    let updated_watcher = store.get_watcher(&watcher.id)?.unwrap_or(watcher);
+
+    Ok(WatchAddResult {
+        watcher: updated_watcher,
+        immediate_dispatches,
+    })
+}
+
+/// Handles `pueued` daemon callback: `t3-job callback <task_id> [exit_code]`.
+pub fn handle_pueue_callback(
+    store: &mut StateStore,
+    pueue: &PueueClient,
+    webhook: &WebhookClient,
+    task_id_raw: &str,
+    fallback_exit_raw: Option<&str>,
+) -> Result<Vec<DispatchSummary>> {
+    // Match pueue-callback.sh safety: ignore non-numeric task IDs without error.
+    if task_id_raw.is_empty() || !task_id_raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Ok(Vec::new());
+    }
+    let Ok(task_id) = task_id_raw.parse::<u64>() else {
+        return Ok(Vec::new());
+    };
+    let fallback_exit = fallback_exit_raw.and_then(|raw| {
+        let rest = raw.strip_prefix('-').unwrap_or(raw);
+        if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+            raw.parse::<i32>().ok()
+        } else {
+            None
+        }
+    });
+
+    let mut live_tasks = match pueue.status_json() {
+        Ok(st) => st.tasks,
+        Err(_) => BTreeMap::new(),
+    };
+
+    let recorded_at = Utc::now().to_rfc3339();
+    let history_record = if let Some(task) = live_tasks.get(&task_id) {
+        let done = task.lifecycle.done_result();
+        HistoryRecord {
+            recorded_at,
+            id: task_id,
+            group: task.group.clone(),
+            label: task.label.clone(),
+            path: task.path.clone(),
+            result: task.lifecycle.status_label().to_string(),
+            exit_code: done.and_then(DoneResult::exit_code),
+            enqueued_at: task.enqueued_at.clone(),
+            start: task.start.clone(),
+            end: task.end.clone(),
+            command: task.command.clone(),
+            spawn_error: done.and_then(DoneResult::spawn_error).map(String::from),
+            status_lookup: None,
+        }
+    } else {
+        let (result_str, done_res) = match fallback_exit {
+            Some(0) => ("Success".to_string(), DoneResult::Success),
+            Some(code) => ("Failed".to_string(), DoneResult::Failed(code)),
+            None => (
+                "Unknown".to_string(),
+                DoneResult::Other("Unknown".to_string()),
+            ),
+        };
+        // Inject synthetic terminal task info so watchers still evaluate if pueue clean raced.
+        live_tasks.insert(
+            task_id,
+            PueueTaskInfo {
+                id: task_id,
+                group: None,
+                label: None,
+                path: None,
+                command: None,
+                lifecycle: TaskLifecycle::Done(done_res),
+                enqueued_at: None,
+                start: None,
+                end: None,
+                duration_secs: None,
+            },
+        );
+        HistoryRecord {
+            recorded_at,
+            id: task_id,
+            group: None,
+            label: None,
+            path: None,
+            result: result_str,
+            exit_code: fallback_exit,
+            enqueued_at: None,
+            start: None,
+            end: None,
+            command: None,
+            spawn_error: None,
+            status_lookup: Some("missing_or_cleaned".to_string()),
+        }
+    };
+
+    store.record_history(&history_record)?;
+
+    let claimed = store.claim_triggered_dispatches(&live_tasks, None, Some(task_id))?;
+    Ok(execute_dispatches(store, pueue, webhook, claimed))
+}
+
+fn execute_dispatches(
+    store: &mut StateStore,
+    pueue: &PueueClient,
+    webhook: &WebhookClient,
+    claimed: Vec<ClaimedDispatch>,
+) -> Vec<DispatchSummary> {
+    let mut summaries = Vec::with_capacity(claimed.len());
+
+    for item in claimed {
+        let payload = build_payload(&item, pueue);
+        let payload_json = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
+        let delivery: DeliveryOutcome = webhook.send(
+            &item.hook,
+            &item.event,
+            &item.watcher.id,
+            payload_json.as_bytes(),
+        );
+
+        let _ = store.finalize_dispatch(
+            item.dispatch_id,
+            &payload_json,
+            delivery.delivered,
+            delivery.http_status,
+            delivery.attempts,
+            delivery.error.as_deref(),
+        );
+
+        summaries.push(DispatchSummary {
+            dispatch_id: item.dispatch_id,
+            watch_id: item.watcher.id,
+            hook_alias: item.hook.alias,
+            event: item.event,
+            outcome: item.outcome,
+            delivered: delivery.delivered,
+            http_status: delivery.http_status,
+            attempts: delivery.attempts,
+            error: delivery.error,
+        });
+    }
+
+    summaries
+}
+
+fn build_payload(claimed: &ClaimedDispatch, pueue: &PueueClient) -> WebhookPayload {
+    let max_lines = claimed.watcher.log_tail_lines.min(MAX_LOG_TAIL_LINES) as usize;
+    let mut succeeded = 0usize;
+    let mut failed = 0usize;
+    let mut pending = 0usize;
+
+    let mut entries = Vec::with_capacity(claimed.tasks.len());
+    for task in &claimed.tasks {
+        let done = task.lifecycle.done_result();
+        match done {
+            Some(r) if r.is_success() => succeeded += 1,
+            Some(_) => failed += 1,
+            None => pending += 1,
+        }
+
+        let log_tail = if done.is_some_and(DoneResult::is_failure) && max_lines > 0 {
+            pueue
+                .task_log_tail(task.id, max_lines, MAX_FAILED_LOG_BYTES)
+                .ok()
+                .map(|(text, _)| text)
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+
+        entries.push(WebhookTaskEntry {
+            id: task.id,
+            group: task.group.clone(),
+            label: task.label.clone(),
+            status: task.lifecycle.status_label().to_string(),
+            exit_code: done.and_then(DoneResult::exit_code),
+            duration_secs: task.duration_secs,
+            path: task.path.clone(),
+            spawn_error: done.and_then(DoneResult::spawn_error).map(String::from),
+            log_tail,
+        });
+    }
+
+    WebhookPayload {
+        event: claimed.event.clone(),
+        watch_id: claimed.watcher.id.clone(),
+        label: claimed.watcher.label.clone(),
+        mode: claimed.watcher.mode,
+        outcome: claimed.outcome.clone(),
+        triggered_by_task_id: claimed.triggered_by_task_id,
+        fired_at: claimed.fired_at.clone(),
+        summary: WebhookSummary {
+            total: claimed.tasks.len(),
+            succeeded,
+            failed,
+            pending,
+        },
+        tasks: entries,
+    }
+}

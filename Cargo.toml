@@ -1,0 +1,27 @@
+[package]
+name = "t3-job"
+version = "0.1.0"
+edition = "2024"
+description = "Project-agnostic Pueue job manager with T3 Code webhook callbacks and MCP server"
+license = "MIT"
+
+[dependencies]
+anyhow = "1.0"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.6", features = ["derive"] }
+getrandom = "0.3"
+hex = "0.4"
+hmac = "0.12"
+libc = "0.2"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-native-roots"] }
+rusqlite = { version = "0.30", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "2.0"
+toml = "0.9"
+url = "2.5"
+
+[dev-dependencies]
+tempfile = "3"

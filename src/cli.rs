@@ -1,0 +1,795 @@
+use std::io::{self, Read};
+use std::path::PathBuf;
+
+use anyhow::{Context, Result, bail};
+use clap::{Args, Parser, Subcommand};
+use serde::Deserialize;
+
+use crate::AppContext;
+use crate::config::parse_env_assignment;
+use crate::fs_sec::read_regular_file_utf8;
+use crate::pueue::{SubmitRequest, parse_priority, parse_task_id_list, prepare_pueue_add};
+use crate::security::{SecretString, SignatureEncoding};
+use crate::store::{DEFAULT_LOG_TAIL_LINES, HookUpsertParams, WatchMode};
+use crate::watcher::{WatchSpec, add_watch_and_evaluate, handle_pueue_callback};
+
+const MAX_STDIN_SECRET_BYTES: usize = 64 * 1024;
+const DEFAULT_WATCH_RETENTION_DAYS: u32 = 14;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "t3-job",
+    version,
+    about = "Project-agnostic Pueue job manager with T3 Code webhook callbacks and MCP server"
+)]
+pub struct Cli {
+    /// Override config file path (default: ~/.config/t3-job/config.toml)
+    #[arg(long, global = true)]
+    pub config: Option<PathBuf>,
+
+    /// Override state directory path (default: ~/.local/state/t3-job)
+    #[arg(long, global = true)]
+    pub state_dir: Option<PathBuf>,
+
+    #[command(subcommand)]
+    pub command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Commands {
+    /// Enqueue a job into pueue with resource/lock guards and optional webhook watch
+    Submit(SubmitArgs),
+    /// Show queue status (forwards arguments to `pueue status`)
+    Status {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Show task logs (forwards arguments to `pueue log`)
+    Log {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Follow running task output (forwards arguments to `pueue follow`)
+    Follow {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Wait for task(s) to finish (forwards arguments to `pueue wait`)
+    Wait {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Kill task(s) (forwards arguments to `pueue kill`)
+    Kill {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Pause a group (or all groups if omitted)
+    Pause(PauseArgs),
+    /// Resume a group (or all groups if omitted)
+    Start(StartArgs),
+    /// Remove finished tasks from pueue (forwards arguments to `pueue clean`)
+    Clean {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Show last N completed jobs as JSONL (default: 20)
+    History {
+        /// Number of most recent entries to print
+        limit: Option<String>,
+    },
+    /// Idempotently configure groups in pueued from config.toml
+    SetupGroups,
+    /// Manage registered T3 Code webhook hooks
+    Hook {
+        #[command(subcommand)]
+        action: HookAction,
+    },
+    /// Manage completion join watchers
+    Watch {
+        #[command(subcommand)]
+        action: WatchAction,
+    },
+    /// Pueued daemon completion callback (`t3-job callback {{ id }} {{ exit_code }}`)
+    Callback {
+        task_id: String,
+        exit_code: Option<String>,
+    },
+    /// Run stdio JSON-RPC 2.0 MCP server
+    Mcp,
+}
+
+#[derive(Debug, Args)]
+pub struct SubmitArgs {
+    /// Queue group name (e.g. gpu, cpu-heavy, cpu-light, default)
+    #[arg(short = 'g', long)]
+    pub group: Option<String>,
+
+    /// Optional profile name defined in config.toml
+    #[arg(long)]
+    pub profile: Option<String>,
+
+    /// Human-readable label shown in pueue status
+    #[arg(short = 'l', long)]
+    pub label: Option<String>,
+
+    /// Dependency task ID(s); repeatable or comma-separated (e.g. 12,13)
+    #[arg(short = 'a', long = "after")]
+    pub after: Vec<String>,
+
+    /// Working directory (default: current directory)
+    #[arg(short = 'w', long)]
+    pub cwd: Option<PathBuf>,
+
+    /// Task priority (signed integer; higher runs first)
+    #[arg(short = 'o', long, allow_hyphen_values = true)]
+    pub priority: Option<String>,
+
+    /// Delay execution (passed to `pueue add -d`)
+    #[arg(short = 'd', long)]
+    pub delay: Option<String>,
+
+    /// Enqueue in stashed state
+    #[arg(short = 's', long)]
+    pub stashed: bool,
+
+    /// Do not set CUDA_VISIBLE_DEVICES="" on CPU groups
+    #[arg(long)]
+    pub allow_gpu: bool,
+
+    /// Skip flock wrapping on GPU-locked groups
+    #[arg(long)]
+    pub no_gpu_lock: bool,
+
+    /// Export additional environment variable(s) KEY=VAL
+    #[arg(long = "env")]
+    pub env: Vec<String>,
+
+    /// Print the pueue command without enqueuing
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Register a completion watcher bound to this hook alias right after enqueue
+    #[arg(long)]
+    pub watch_hook: Option<String>,
+
+    /// Watcher trigger mode: all-or-fail (default), all, each
+    #[arg(long, default_value = "all-or-fail")]
+    pub watch_mode: String,
+
+    /// Optional label for the registered watcher
+    #[arg(long)]
+    pub watch_label: Option<String>,
+
+    /// Max log tail lines attached for failed tasks (0..=30)
+    #[arg(long, default_value_t = DEFAULT_LOG_TAIL_LINES)]
+    pub log_tail_lines: u32,
+
+    /// Emit machine-readable JSON output
+    #[arg(long)]
+    pub json: bool,
+
+    /// Command to execute (pass after `--`)
+    #[arg(last = true)]
+    pub command: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct PauseArgs {
+    /// Wait for running tasks to finish instead of sending SIGSTOP
+    #[arg(short = 'w', long)]
+    pub wait: bool,
+
+    /// Target group name (pauses all groups if omitted)
+    pub group: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct StartArgs {
+    /// Target group name (resumes all groups if omitted)
+    pub group: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum HookAction {
+    /// Register or update a webhook hook alias (URL/secret read from stdin/file, never CLI args)
+    Set(HookSetArgs),
+    /// List registered hooks (tokens and secrets are always masked)
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove a hook alias and cancel its active watchers
+    Rm {
+        alias: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Prune expired hooks and old completed/cancelled watchers
+    Prune {
+        /// Retention days for completed/cancelled watchers (0 removes all inactive watchers)
+        #[arg(long, default_value_t = DEFAULT_WATCH_RETENTION_DAYS)]
+        watch_retention_days: u32,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct HookSetArgs {
+    /// Hook alias (e.g. thread-main)
+    pub alias: String,
+
+    /// Read JSON object {url|webhook_url, secret?, header?, prefix?, encoding?, ttl_days?} from stdin
+    #[arg(long)]
+    pub json_stdin: bool,
+
+    /// Read webhook URL from stdin
+    #[arg(long)]
+    pub url_stdin: bool,
+
+    /// Read optional HMAC secret from a regular file (O_NOFOLLOW)
+    #[arg(long)]
+    pub secret_file: Option<PathBuf>,
+
+    /// HMAC signature HTTP header name (default: X-T3-Job-Signature)
+    #[arg(long)]
+    pub header: Option<String>,
+
+    /// HMAC signature value prefix (default: sha256=)
+    #[arg(long)]
+    pub prefix: Option<String>,
+
+    /// HMAC signature encoding: hex (default) or base64
+    #[arg(long)]
+    pub encoding: Option<String>,
+
+    /// TTL in days (default: 30; 0 disables expiry)
+    #[arg(long)]
+    pub ttl_days: Option<u32>,
+
+    /// Emit JSON output
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum WatchAction {
+    /// Register a completion join watcher on one or more task IDs
+    Add(WatchAddArgs),
+    /// List active (or --all) watchers
+    List {
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Cancel an active watcher
+    Cancel {
+        watch_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct WatchAddArgs {
+    /// Comma-separated task IDs (e.g. 12,13)
+    #[arg(long)]
+    pub tasks: String,
+
+    /// Hook alias to notify
+    #[arg(long)]
+    pub hook: String,
+
+    /// Trigger mode: all-or-fail (default), all, each
+    #[arg(long, default_value = "all-or-fail")]
+    pub mode: String,
+
+    /// Optional human-readable label included in webhook payload
+    #[arg(long)]
+    pub label: Option<String>,
+
+    /// Max trailing log lines attached for failed tasks (0..=30)
+    #[arg(long, default_value_t = DEFAULT_LOG_TAIL_LINES)]
+    pub log_tail_lines: u32,
+
+    /// Emit JSON output
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct HookStdinJson {
+    #[serde(alias = "webhook_url")]
+    url: String,
+    #[serde(default)]
+    secret: Option<String>,
+    #[serde(default)]
+    header: Option<String>,
+    #[serde(default)]
+    prefix: Option<String>,
+    #[serde(default)]
+    encoding: Option<String>,
+    #[serde(default)]
+    ttl_days: Option<u32>,
+}
+
+pub fn run(cli: Cli) -> Result<i32> {
+    let ctx = AppContext::load(cli.config.as_deref(), cli.state_dir.as_deref())?;
+
+    match cli.command {
+        Commands::Submit(args) => cmd_submit(&ctx, args),
+        Commands::Status { args } => {
+            let mut full = vec!["status".to_string()];
+            full.extend(args);
+            ctx.pueue.passthrough(&full)
+        }
+        Commands::Log { args } => {
+            let mut full = vec!["log".to_string()];
+            full.extend(args);
+            ctx.pueue.passthrough(&full)
+        }
+        Commands::Follow { args } => {
+            let mut full = vec!["follow".to_string()];
+            full.extend(args);
+            ctx.pueue.passthrough(&full)
+        }
+        Commands::Wait { args } => {
+            if args.is_empty() {
+                bail!("usage: t3-job wait <task_id...|options>");
+            }
+            let mut full = vec!["wait".to_string()];
+            full.extend(args);
+            ctx.pueue.passthrough(&full)
+        }
+        Commands::Kill { args } => {
+            if args.is_empty() {
+                bail!("usage: t3-job kill <task_id...|options>");
+            }
+            let mut full = vec!["kill".to_string()];
+            full.extend(args);
+            ctx.pueue.passthrough(&full)
+        }
+        Commands::Pause(args) => cmd_pause(&ctx, args),
+        Commands::Start(args) => cmd_start(&ctx, args),
+        Commands::Clean { args } => {
+            let mut full = vec!["clean".to_string()];
+            full.extend(args);
+            ctx.pueue.passthrough(&full)
+        }
+        Commands::History { limit } => cmd_history(&ctx, limit.as_deref()),
+        Commands::SetupGroups => {
+            let out = ctx.pueue.setup_groups(&ctx.config)?;
+            print!("{out}");
+            Ok(0)
+        }
+        Commands::Hook { action } => cmd_hook(&ctx, action),
+        Commands::Watch { action } => cmd_watch(&ctx, action),
+        Commands::Callback { task_id, exit_code } => {
+            let mut store = ctx.open_store()?;
+            let dispatches = handle_pueue_callback(
+                &mut store,
+                &ctx.pueue,
+                &ctx.webhook,
+                &task_id,
+                exit_code.as_deref(),
+            )?;
+            for d in dispatches {
+                if !d.delivered {
+                    eprintln!(
+                        "t3-job callback: webhook delivery failed for watch={} hook={} status={:?} err={}",
+                        d.watch_id,
+                        d.hook_alias,
+                        d.http_status,
+                        d.error.as_deref().unwrap_or("unknown")
+                    );
+                }
+            }
+            Ok(0)
+        }
+        Commands::Mcp => {
+            crate::mcp::run_stdio_server(&ctx)?;
+            Ok(0)
+        }
+    }
+}
+
+fn cmd_submit(ctx: &AppContext, args: SubmitArgs) -> Result<i32> {
+    let mut after_ids = Vec::new();
+    for raw in &args.after {
+        let parsed = parse_task_id_list(raw)
+            .map_err(|_| anyhow::anyhow!("invalid --after task id list: {raw}"))?;
+        after_ids.extend(parsed);
+    }
+
+    let priority = match &args.priority {
+        Some(raw) => Some(parse_priority(raw)?),
+        None => None,
+    };
+
+    let mut env_pairs = Vec::new();
+    for raw in &args.env {
+        env_pairs.push(parse_env_assignment(raw)?);
+    }
+
+    let watch_mode = WatchMode::parse(&args.watch_mode)?;
+
+    let req = SubmitRequest {
+        group: args.group,
+        profile: args.profile,
+        label: args.label.clone(),
+        after: after_ids,
+        cwd: args.cwd,
+        priority,
+        delay: args.delay,
+        stashed: args.stashed,
+        allow_gpu: args.allow_gpu,
+        no_gpu_lock: args.no_gpu_lock,
+        env: env_pairs,
+        command: args.command,
+        dry_run: args.dry_run,
+    };
+
+    let prepared = prepare_pueue_add(&ctx.config, &req)?;
+
+    // Validate hook alias up-front before enqueuing so we never leave orphan tasks.
+    if let Some(ref alias) = args.watch_hook {
+        let store = ctx.open_store()?;
+        let hooks = store.list_hooks()?;
+        let found = hooks.iter().find(|h| h.alias == *alias);
+        match found {
+            None => bail!("unknown --watch-hook alias '{alias}'"),
+            Some(h) if h.expired => bail!("--watch-hook alias '{alias}' has expired"),
+            Some(_) => {}
+        }
+    }
+
+    if args.dry_run {
+        let line = prepared.format_dry_run(ctx.pueue.bin());
+        if args.json {
+            let out = serde_json::json!({
+                "dry_run": true,
+                "group": prepared.group,
+                "cwd": prepared.cwd,
+                "command": line,
+                "pueue_args": prepared.pueue_args,
+                "watch_hook": args.watch_hook,
+                "watch_mode": args.watch_hook.as_ref().map(|_| watch_mode.as_str()),
+            });
+            println!("{}", serde_json::to_string_pretty(&out)?);
+        } else {
+            println!("{line}");
+        }
+        return Ok(0);
+    }
+
+    let task_id = ctx.pueue.add(&prepared)?;
+
+    let watch_res = if let Some(ref alias) = args.watch_hook {
+        let mut store = ctx.open_store()?;
+        let watch_label = args.watch_label.or(args.label);
+        Some(add_watch_and_evaluate(
+            &mut store,
+            &ctx.pueue,
+            &ctx.webhook,
+            WatchSpec {
+                hook_alias: alias,
+                task_ids: &[task_id],
+                mode: watch_mode,
+                label: watch_label,
+                log_tail_lines: args.log_tail_lines,
+            },
+        )?)
+    } else {
+        None
+    };
+
+    if args.json {
+        let out = serde_json::json!({
+            "task_id": task_id,
+            "group": prepared.group,
+            "cwd": prepared.cwd,
+            "watch": watch_res,
+        });
+        println!("{}", serde_json::to_string_pretty(&out)?);
+    } else {
+        println!("{task_id}");
+        if let Some(wr) = watch_res {
+            eprintln!(
+                "t3-job: registered watch {} (mode={}, state={})",
+                wr.watcher.id,
+                wr.watcher.mode.as_str(),
+                wr.watcher.state
+            );
+        }
+    }
+    Ok(0)
+}
+
+fn cmd_pause(ctx: &AppContext, args: PauseArgs) -> Result<i32> {
+    let mut pueue_args = vec!["pause".to_string()];
+    if args.wait {
+        pueue_args.push("--wait".to_string());
+    }
+    if let Some(group) = args.group {
+        ctx.config.group(&group)?;
+        pueue_args.push("-g".to_string());
+        pueue_args.push(group);
+    } else {
+        pueue_args.push("--all".to_string());
+    }
+    ctx.pueue.passthrough(&pueue_args)
+}
+
+fn cmd_start(ctx: &AppContext, args: StartArgs) -> Result<i32> {
+    let mut pueue_args = vec!["start".to_string()];
+    if let Some(group) = args.group {
+        ctx.config.group(&group)?;
+        pueue_args.push("-g".to_string());
+        pueue_args.push(group);
+    } else {
+        pueue_args.push("--all".to_string());
+    }
+    ctx.pueue.passthrough(&pueue_args)
+}
+
+fn cmd_history(ctx: &AppContext, limit_raw: Option<&str>) -> Result<i32> {
+    let limit: usize = match limit_raw {
+        None => 20,
+        Some(raw) => {
+            if raw.is_empty() || raw.contains('\n') || !raw.bytes().all(|b| b.is_ascii_digit()) {
+                bail!("history count must be a non-negative integer: {raw}");
+            }
+            raw.parse()
+                .with_context(|| format!("invalid history count: {raw}"))?
+        }
+    };
+
+    if ctx.paths.db_path.exists() {
+        let store = ctx.open_store()?;
+        let rows = store.read_history(limit)?;
+        if !rows.is_empty() {
+            for r in rows {
+                println!("{}", serde_json::to_string(&r)?);
+            }
+            return Ok(0);
+        }
+    }
+
+    if !ctx.paths.history_path.exists() {
+        println!("No job history yet ({})", ctx.paths.history_path.display());
+        return Ok(0);
+    }
+
+    let content = std::fs::read_to_string(&ctx.paths.history_path)?;
+    let lines: Vec<&str> = content.lines().collect();
+    let start = lines.len().saturating_sub(limit);
+    for line in &lines[start..] {
+        println!("{line}");
+    }
+    Ok(0)
+}
+
+fn cmd_hook(ctx: &AppContext, action: HookAction) -> Result<i32> {
+    let mut store = ctx.open_store()?;
+    match action {
+        HookAction::Set(args) => {
+            if args.json_stdin == args.url_stdin {
+                bail!(
+                    "specify exactly one of --url-stdin or --json-stdin (webhook URLs and secrets are never accepted as CLI arguments to avoid `ps` exposure)"
+                );
+            }
+
+            let mut stdin_buf = String::new();
+            io::stdin()
+                .take((MAX_STDIN_SECRET_BYTES + 1) as u64)
+                .read_to_string(&mut stdin_buf)
+                .context("failed to read hook configuration from stdin")?;
+            if stdin_buf.len() > MAX_STDIN_SECRET_BYTES {
+                bail!("stdin input exceeds maximum allowed size");
+            }
+
+            let secret_from_file = match &args.secret_file {
+                Some(path) => {
+                    let s = read_regular_file_utf8(path, MAX_STDIN_SECRET_BYTES)?;
+                    Some(SecretString::new(
+                        s.trim_end_matches(['\r', '\n']).to_string(),
+                    ))
+                }
+                None => None,
+            };
+
+            let (url, secret, header, prefix, encoding, ttl_days) = if args.json_stdin {
+                let parsed: HookStdinJson = serde_json::from_str(&stdin_buf)
+                    .map_err(|_| anyhow::anyhow!("failed to parse JSON object from stdin"))?;
+                let enc = match args.encoding.as_deref().or(parsed.encoding.as_deref()) {
+                    Some(e) => Some(SignatureEncoding::parse(e)?),
+                    None => None,
+                };
+                (
+                    SecretString::new(parsed.url),
+                    secret_from_file.or_else(|| parsed.secret.map(SecretString::new)),
+                    args.header.or(parsed.header),
+                    args.prefix.or(parsed.prefix),
+                    enc,
+                    args.ttl_days.or(parsed.ttl_days),
+                )
+            } else {
+                let enc = match args.encoding.as_deref() {
+                    Some(e) => Some(SignatureEncoding::parse(e)?),
+                    None => None,
+                };
+                (
+                    SecretString::new(stdin_buf.trim().to_string()),
+                    secret_from_file,
+                    args.header,
+                    args.prefix,
+                    enc,
+                    args.ttl_days,
+                )
+            };
+
+            let info = store.upsert_hook(HookUpsertParams {
+                alias: args.alias,
+                url,
+                secret,
+                header,
+                prefix,
+                encoding,
+                ttl_days,
+            })?;
+
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&info)?);
+            } else {
+                println!(
+                    "hook '{}' saved (url={}, secret={}, header={}, prefix={}, expires_at={})",
+                    info.alias,
+                    info.url_masked,
+                    if info.has_secret { "set" } else { "none" },
+                    info.header,
+                    info.prefix,
+                    info.expires_at.as_deref().unwrap_or("never"),
+                );
+            }
+            Ok(0)
+        }
+        HookAction::List { json } => {
+            let hooks = store.list_hooks()?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&hooks)?);
+            } else if hooks.is_empty() {
+                println!("No hooks registered.");
+            } else {
+                for h in hooks {
+                    println!(
+                        "{}\t{}\tsecret={}\theader={}\texpires={}{}",
+                        h.alias,
+                        h.url_masked,
+                        if h.has_secret { "yes" } else { "no" },
+                        h.header,
+                        h.expires_at.as_deref().unwrap_or("never"),
+                        if h.expired { " [EXPIRED]" } else { "" },
+                    );
+                }
+            }
+            Ok(0)
+        }
+        HookAction::Rm { alias, json } => {
+            let (deleted, cancelled) = store.remove_hook(&alias)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "alias": alias,
+                        "deleted": deleted,
+                        "cancelled_watchers": cancelled,
+                    }))?
+                );
+            } else if deleted {
+                println!("hook '{alias}' removed (cancelled {cancelled} active watcher(s))");
+            } else {
+                println!("hook '{alias}' not found");
+            }
+            Ok(0)
+        }
+        HookAction::Prune {
+            watch_retention_days,
+            json,
+        } => {
+            let summary = store.prune(watch_retention_days)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+            } else {
+                println!(
+                    "pruned {} expired hook(s), cancelled {} active watcher(s), removed {} inactive watcher(s)",
+                    summary.expired_hooks_removed,
+                    summary.active_watchers_cancelled,
+                    summary.inactive_watchers_removed,
+                );
+            }
+            Ok(0)
+        }
+    }
+}
+
+fn cmd_watch(ctx: &AppContext, action: WatchAction) -> Result<i32> {
+    let mut store = ctx.open_store()?;
+    match action {
+        WatchAction::Add(args) => {
+            let task_ids = parse_task_id_list(&args.tasks)
+                .map_err(|_| anyhow::anyhow!("invalid --tasks id list: {}", args.tasks))?;
+            let mode = WatchMode::parse(&args.mode)?;
+            let res = add_watch_and_evaluate(
+                &mut store,
+                &ctx.pueue,
+                &ctx.webhook,
+                WatchSpec {
+                    hook_alias: &args.hook,
+                    task_ids: &task_ids,
+                    mode,
+                    label: args.label,
+                    log_tail_lines: args.log_tail_lines,
+                },
+            )?;
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                println!(
+                    "watch {} created (hook={}, mode={}, tasks={:?}, state={})",
+                    res.watcher.id,
+                    res.watcher.hook_alias,
+                    res.watcher.mode.as_str(),
+                    res.watcher.task_ids,
+                    res.watcher.state,
+                );
+                for d in &res.immediate_dispatches {
+                    println!(
+                        "  immediate dispatch {}: event={} outcome={} delivered={} status={:?}",
+                        d.dispatch_id, d.event, d.outcome, d.delivered, d.http_status
+                    );
+                }
+            }
+            Ok(0)
+        }
+        WatchAction::List { all, json } => {
+            let watchers = store.list_watchers(all)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&watchers)?);
+            } else if watchers.is_empty() {
+                println!("No watchers found.");
+            } else {
+                for w in watchers {
+                    println!(
+                        "{}\tstate={}\tmode={}\thook={}\ttasks={:?}\tlabel={}",
+                        w.id,
+                        w.state,
+                        w.mode.as_str(),
+                        w.hook_alias,
+                        w.task_ids,
+                        w.label.as_deref().unwrap_or("-"),
+                    );
+                }
+            }
+            Ok(0)
+        }
+        WatchAction::Cancel { watch_id, json } => {
+            let cancelled = store.cancel_watcher(&watch_id)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "watch_id": watch_id,
+                        "cancelled": cancelled,
+                    }))?
+                );
+            } else if cancelled {
+                println!("watch '{watch_id}' cancelled");
+            } else {
+                println!("watch '{watch_id}' not active or not found");
+            }
+            Ok(0)
+        }
+    }
+}

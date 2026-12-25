@@ -1,0 +1,36 @@
+# ~/.config/t3-job/config.toml
+# If this file does not exist, t3-job uses the defaults below.
+
+default_group = "cpu-light"
+# pueue_bin = "pueue"
+# gpu_lock_path = "/run/user/1000/t3-job-gpu.lock" # override with T3_JOB_GPU_LOCK
+
+[groups.gpu]
+parallel = 1
+gpu_lock = true
+hide_cuda = false
+
+[groups.cpu-heavy]
+parallel = 1
+gpu_lock = false
+hide_cuda = true
+
+[groups.cpu-light]
+parallel = 2
+gpu_lock = false
+hide_cuda = true
+
+[groups.default]
+parallel = 1
+gpu_lock = false
+hide_cuda = true
+
+# Optional environment variables exported when unset in the caller's environment
+# [default_env]
+# UV_CACHE_DIR = "/home/plat/.cache/uv"
+
+# Optional reusable profiles (`t3-job submit --profile python-gpu -- ...`)
+# [profiles.python-gpu]
+# group = "gpu"
+# [profiles.python-gpu.env]
+# PYTORCH_CUDA_ALLOC_CONF = "expandable_segments:True"
