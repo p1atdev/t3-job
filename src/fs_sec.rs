@@ -139,13 +139,18 @@ pub fn append_secure_file(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Reads a config file safely: rejects FIFOs/non-regular files and enforces a byte cap.
+/// Reads a config file safely: rejects symlinks (O_NOFOLLOW), FIFOs/non-regular files, and enforces a byte cap.
 pub fn read_config_file_utf8(path: &Path) -> Result<String> {
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
         .open(path)
-        .with_context(|| format!("failed to open config {}", path.display()))?;
+        .with_context(|| {
+            format!(
+                "refusing to open config {} (symlink or inaccessible)",
+                path.display()
+            )
+        })?;
 
     let meta = file
         .metadata()

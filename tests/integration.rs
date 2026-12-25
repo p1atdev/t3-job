@@ -1789,3 +1789,463 @@ elif args == ["group"]:
     assert!(hist_out.contains("\"exit_code\":2"));
     assert!(hist_out.contains("missing_or_cleaned"));
 }
+
+#[test]
+fn r2_pueue_reset_ghost_id_rejected_fail_closed() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    let server = MockHttpServer::start();
+
+    let mut tasks = BTreeMap::new();
+    tasks.insert(
+        1,
+        json!({"id": 1, "group": "gpu", "status": {"Done": {"result": "Success"}}}),
+    );
+    let mock = create_stateful_pueue(tmp.path(), &tasks, &BTreeMap::new());
+
+    let hook_json = json!({
+        "webhook_url": format!("{}/ghost/tok", server.base_url())
+    })
+    .to_string();
+    assert!(
+        run_cli(
+            &state_dir,
+            Some(&mock.bin_path),
+            &["hook", "set", "g", "--json-stdin"],
+            Some(&hook_json),
+            &[],
+        )
+        .status
+        .success()
+    );
+
+    // Record task 1 in history, then simulate `pueue reset` (task 1 gone from status_json)
+    assert!(
+        run_cli(
+            &state_dir,
+            Some(&mock.bin_path),
+            &["callback", "1", "0"],
+            None,
+            &[]
+        )
+        .status
+        .success()
+    );
+    mock.remove_task(1);
+
+    // [R2-P1-1] `watch add --tasks 1` MUST fail closed and NEVER fire a ghost webhook from history
+    let ghost = run_cli(
+        &state_dir,
+        Some(&mock.bin_path),
+        &["watch", "add", "--tasks", "1", "--hook", "g"],
+        None,
+        &[],
+    );
+    assert!(!ghost.status.success());
+    assert!(String::from_utf8_lossy(&ghost.stderr).contains("not found in pueue status"));
+    assert_eq!(server.received().len(), 0);
+}
+
+#[test]
+fn r2_expired_hook_retry_full_payload_each_mode_continuation_and_inflight_dedup() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    let server = MockHttpServer::start();
+
+    let mut tasks = BTreeMap::new();
+    tasks.insert(
+        1,
+        json!({"id": 1, "group": "gpu", "label": "step-1", "path": "/repo", "status": "Running"}),
+    );
+    tasks.insert(
+        2,
+        json!({"id": 2, "group": "gpu", "label": "step-2", "path": "/repo", "status": "Running"}),
+    );
+    tasks.insert(
+        3,
+        json!({"id": 3, "group": "cpu-light", "label": "single-job", "path": "/repo", "status": "Running"}),
+    );
+    let mut logs = BTreeMap::new();
+    logs.insert(3, "fatal error on single-job\n".to_string());
+    let mock = create_stateful_pueue(tmp.path(), &tasks, &logs);
+
+    let hook_url = format!("{}/r2-hook/tok_r2", server.base_url());
+    let hook_json = json!({ "webhook_url": hook_url, "ttl_days": 7 }).to_string();
+    assert!(
+        run_cli(
+            &state_dir,
+            Some(&mock.bin_path),
+            &["hook", "set", "exp", "--json-stdin"],
+            Some(&hook_json),
+            &[],
+        )
+        .status
+        .success()
+    );
+
+    // Register two watchers: (A) all-or-fail on task 3, (B) each on tasks 1,2
+    let w_single = run_cli(
+        &state_dir,
+        Some(&mock.bin_path),
+        &[
+            "watch",
+            "add",
+            "--tasks",
+            "3",
+            "--hook",
+            "exp",
+            "--mode",
+            "all-or-fail",
+            "--label",
+            "single-watch",
+            "--json",
+        ],
+        None,
+        &[],
+    );
+    assert!(w_single.status.success());
+    let w_single_id = serde_json::from_slice::<Value>(&w_single.stdout).unwrap()["watcher"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let w_each = run_cli(
+        &state_dir,
+        Some(&mock.bin_path),
+        &[
+            "watch",
+            "add",
+            "--tasks",
+            "1,2",
+            "--hook",
+            "exp",
+            "--mode",
+            "each",
+            "--label",
+            "each-watch",
+            "--json",
+        ],
+        None,
+        &[],
+    );
+    assert!(w_each.status.success());
+    let w_each_id = serde_json::from_slice::<Value>(&w_each.stdout).unwrap()["watcher"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Expire hook `exp` in SQLite before tasks finish
+    {
+        let conn = rusqlite::Connection::open(state_dir.join("state.sqlite3")).unwrap();
+        conn.execute(
+            "UPDATE hooks SET expires_at = '2020-01-01T00:00:00Z' WHERE alias = 'exp'",
+            [],
+        )
+        .unwrap();
+    }
+
+    // Complete task 3 (Failed) and task 1 (Success) while hook is expired -> both fail delivery
+    mock.set_task(
+        3,
+        json!({"id": 3, "group": "cpu-light", "label": "single-job", "path": "/repo", "status": {"Done": {"result": {"Failed": 2}}}}),
+    );
+    mock.set_task(
+        1,
+        json!({"id": 1, "group": "gpu", "label": "step-1", "path": "/repo", "status": {"Done": {"result": "Success"}}}),
+    );
+    assert!(
+        run_cli(
+            &state_dir,
+            Some(&mock.bin_path),
+            &["callback", "3", "2"],
+            None,
+            &[]
+        )
+        .status
+        .success()
+    );
+    assert!(
+        run_cli(
+            &state_dir,
+            Some(&mock.bin_path),
+            &["callback", "1", "0"],
+            None,
+            &[]
+        )
+        .status
+        .success()
+    );
+    assert_eq!(server.received().len(), 0);
+
+    // [R2-P1-2] Each watcher with task 2 still pending MUST remain `active` (not abandoned!)
+    let list_before = run_cli(
+        &state_dir,
+        Some(&mock.bin_path),
+        &["watch", "list", "--all", "--json"],
+        None,
+        &[],
+    );
+    let watchers_before: Vec<Value> = serde_json::from_slice(&list_before.stdout).unwrap();
+    let ws = watchers_before
+        .iter()
+        .find(|w| w["id"] == w_single_id)
+        .unwrap();
+    let we = watchers_before
+        .iter()
+        .find(|w| w["id"] == w_each_id)
+        .unwrap();
+    assert_eq!(ws["state"], "delivery_failed");
+    assert_eq!(we["state"], "active");
+    assert_eq!(we["delivery_status"], "failed");
+
+    // Renew hook `exp` with same URL & fresh TTL, then run `watch retry`
+    assert!(
+        run_cli(
+            &state_dir,
+            Some(&mock.bin_path),
+            &["hook", "set", "exp", "--json-stdin"],
+            Some(&hook_json),
+            &[],
+        )
+        .status
+        .success()
+    );
+    let retry_all = run_cli(
+        &state_dir,
+        Some(&mock.bin_path),
+        &["watch", "retry", "--json"],
+        None,
+        &[],
+    );
+    assert!(retry_all.status.success());
+    let retry_val: Value = serde_json::from_slice(&retry_all.stdout).unwrap();
+    assert_eq!(retry_val["retried"], 2);
+    assert_eq!(server.received().len(), 2);
+
+    // Verify retried payloads are COMPLETE WebhookPayloads (NOT "{}"), including log_tail for task 3!
+    let payloads: Vec<Value> = server
+        .received()
+        .iter()
+        .map(|r| serde_json::from_slice(&r.body).unwrap())
+        .collect();
+    let p_single = payloads
+        .iter()
+        .find(|p| p["watch_id"] == w_single_id)
+        .expect("missing retried single-watch payload");
+    assert!(p_single["dispatch_id"].as_i64().unwrap() > 0);
+    assert_eq!(p_single["event"], "job.watch.failed");
+    assert_eq!(p_single["tasks"][0]["id"], 3);
+    assert!(
+        p_single["tasks"][0]["log_tail"]
+            .as_str()
+            .unwrap()
+            .contains("fatal error on single-job")
+    );
+
+    let p_each_1 = payloads
+        .iter()
+        .find(|p| p["watch_id"] == w_each_id)
+        .expect("missing retried each-watch task 1 payload");
+    assert_eq!(p_each_1["event"], "job.task.succeeded");
+    assert_eq!(p_each_1["triggered_by_task_id"], 1);
+    assert_eq!(p_each_1["tasks"][0]["id"], 1);
+
+    // [R2-P1-2] Now complete task 2 with a 350ms delayed HTTP response AND run `watch retry`
+    // concurrently while task 2's dispatch is in-flight `pending` -> MUST fire task 2 strictly ONCE!
+    server.clear();
+    server.queue_delayed_status(200, 350);
+    mock.set_task(
+        2,
+        json!({"id": 2, "group": "gpu", "label": "step-2", "path": "/repo", "status": {"Done": {"result": "Success"}}}),
+    );
+
+    let sd_clone = state_dir.clone();
+    let pb_clone = mock.bin_path.clone();
+    let cb_thread = thread::spawn(move || {
+        let out = run_cli(
+            &sd_clone,
+            Some(&pb_clone),
+            &["callback", "2", "0"],
+            None,
+            &[],
+        );
+        assert!(out.status.success());
+    });
+
+    // Wait briefly so callback has claimed dispatch 2 (status='pending', fresh lease) and is mid-HTTP
+    thread::sleep(std::time::Duration::from_millis(100));
+    let concurrent_retry = run_cli(
+        &state_dir,
+        Some(&mock.bin_path),
+        &["watch", "retry", &w_each_id, "--json"],
+        None,
+        &[],
+    );
+    assert!(concurrent_retry.status.success());
+    let cr_val: Value = serde_json::from_slice(&concurrent_retry.stdout).unwrap();
+    assert_eq!(
+        cr_val["retried"], 0,
+        "in-flight pending dispatch must NOT be reclaimed by concurrent watch retry"
+    );
+
+    cb_thread.join().unwrap();
+    assert_eq!(
+        server.received().len(),
+        1,
+        "task 2 must be delivered strictly once"
+    );
+    let p_each_2: Value = serde_json::from_slice(&server.received()[0].body).unwrap();
+    assert_eq!(p_each_2["event"], "job.task.succeeded");
+    assert_eq!(p_each_2["triggered_by_task_id"], 2);
+
+    // After both tasks delivered, each-watch transitions cleanly to `delivered`
+    let list_final = run_cli(
+        &state_dir,
+        Some(&mock.bin_path),
+        &["watch", "list", "--all", "--json"],
+        None,
+        &[],
+    );
+    let final_watchers: Vec<Value> = serde_json::from_slice(&list_final.stdout).unwrap();
+    let we_final = final_watchers
+        .iter()
+        .find(|w| w["id"] == w_each_id)
+        .unwrap();
+    assert_eq!(we_final["state"], "delivered");
+}
+
+#[test]
+fn r2_config_symlink_dangling_history_symlink_control_chars_and_unknown_fields() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    let (fake_pueue, _) = create_capture_pueue(tmp.path());
+
+    // 1. [R2-P2-1] Config::load rejects symlinked config.toml (without leaking target contents)
+    let secret_target = tmp.path().join("sensitive.txt");
+    fs::write(&secret_target, "SENSITIVE_SECRET_LINE = not toml !!!").unwrap();
+    let sym_cfg = tmp.path().join("sym-config.toml");
+    symlink(&secret_target, &sym_cfg).unwrap();
+    let cfg_res = run_cli(
+        &state_dir,
+        Some(&fake_pueue),
+        &["--config", sym_cfg.to_str().unwrap(), "hook", "list"],
+        None,
+        &[],
+    );
+    assert!(!cfg_res.status.success());
+    let cfg_err = String::from_utf8_lossy(&cfg_res.stderr);
+    assert!(cfg_err.contains("symlink"));
+    assert!(!cfg_err.contains("SENSITIVE_SECRET_LINE"));
+
+    // 2. [R2-P2-1] `cmd_history` rejects dangling symlink fail-closed (does NOT say "No job history yet")
+    let dangling_hist = tmp.path().join("dangling-history.jsonl");
+    symlink(tmp.path().join("does-not-exist-target"), &dangling_hist).unwrap();
+    let dang_res = run_cli(
+        &state_dir,
+        Some(&fake_pueue),
+        &["history", "10"],
+        None,
+        &[("T3_JOB_HISTORY_FILE", dangling_hist.to_str().unwrap())],
+    );
+    assert!(!dang_res.status.success());
+    assert!(String::from_utf8_lossy(&dang_res.stderr).contains("symlink"));
+
+    // 3. [R2-P2-2] Control characters (\n, \x1b) rejected in --label, --delay, --env, and watch --label
+    for bad in ["bad\nlabel", "ansi\x1b[31mred"] {
+        let r_lbl = run_cli(
+            &state_dir,
+            Some(&fake_pueue),
+            &["submit", "-l", bad, "--dry-run", "--", "echo", "hi"],
+            None,
+            &[],
+        );
+        assert!(
+            !r_lbl.status.success(),
+            "expected --label rejection for {bad:?}"
+        );
+        assert!(String::from_utf8_lossy(&r_lbl.stderr).contains("control"));
+
+        let r_dly = run_cli(
+            &state_dir,
+            Some(&fake_pueue),
+            &["submit", "-d", bad, "--dry-run", "--", "echo", "hi"],
+            None,
+            &[],
+        );
+        assert!(
+            !r_dly.status.success(),
+            "expected --delay rejection for {bad:?}"
+        );
+
+        let env_arg = format!("FOO={bad}");
+        let r_env = run_cli(
+            &state_dir,
+            Some(&fake_pueue),
+            &["submit", "--env", &env_arg, "--dry-run", "--", "echo", "hi"],
+            None,
+            &[],
+        );
+        assert!(
+            !r_env.status.success(),
+            "expected --env rejection for {bad:?}"
+        );
+    }
+
+    // watch --label control character rejection
+    let mut tasks = BTreeMap::new();
+    tasks.insert(5, json!({"id": 5, "group": "gpu", "status": "Running"}));
+    let mock = create_stateful_pueue(tmp.path(), &tasks, &BTreeMap::new());
+    assert!(
+        run_cli(
+            &state_dir,
+            Some(&mock.bin_path),
+            &["hook", "set", "ctl", "--url-stdin"],
+            Some("http://127.0.0.1:9999/h\n"),
+            &[],
+        )
+        .status
+        .success()
+    );
+    for bad in ["bad\nwatch", "esc\x1bwatch"] {
+        let r_w = run_cli(
+            &state_dir,
+            Some(&mock.bin_path),
+            &[
+                "watch", "add", "--tasks", "5", "--hook", "ctl", "--label", bad,
+            ],
+            None,
+            &[],
+        );
+        assert!(
+            !r_w.status.success(),
+            "expected watch --label rejection for {bad:?}"
+        );
+        assert!(String::from_utf8_lossy(&r_w.stderr).contains("control"));
+    }
+
+    // 4. [R2-P3-1] Unknown fields rejected in HookStdinJson and config.toml
+    let bad_hook_json = run_cli(
+        &state_dir,
+        Some(&mock.bin_path),
+        &["hook", "set", "typo", "--json-stdin"],
+        Some(r#"{"webhook_url":"http://127.0.0.1:9999/h","hmac_secret":"oops"}"#),
+        &[],
+    );
+    assert!(!bad_hook_json.status.success());
+
+    let bad_toml = tmp.path().join("typo-config.toml");
+    fs::write(
+        &bad_toml,
+        "default_group = \"cpu-light\"\ngpu_lock_file = \"/tmp/x.lock\"\n",
+    )
+    .unwrap();
+    let bad_toml_res = run_cli(
+        &state_dir,
+        Some(&fake_pueue),
+        &["--config", bad_toml.to_str().unwrap(), "hook", "list"],
+        None,
+        &[],
+    );
+    assert!(!bad_toml_res.status.success());
+    assert!(String::from_utf8_lossy(&bad_toml_res.stderr).contains("parse TOML"));
+}

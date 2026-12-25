@@ -6,7 +6,7 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
-use crate::config::RuntimePaths;
+use crate::config::{RuntimePaths, reject_control_chars};
 use crate::fs_sec::{
     append_secure_file, ensure_regular_file_0600, ensure_secure_dir, verify_optional_regular_0600,
 };
@@ -157,10 +157,17 @@ pub struct DispatchRecord {
 }
 
 #[derive(Debug, Clone)]
+pub enum ClaimHookState {
+    Ready(HookRecord),
+    Missing,
+    Expired,
+}
+
+#[derive(Debug, Clone)]
 pub struct ClaimedDispatch {
     pub dispatch_id: i64,
     pub watcher: WatcherRecord,
-    pub hook: HookRecord,
+    pub hook_state: ClaimHookState,
     pub event: String,
     pub outcome: String,
     pub triggered_by_task_id: Option<u64>,
@@ -290,7 +297,8 @@ impl StateStore {
                 attempts INTEGER NOT NULL DEFAULT 0,
                 error TEXT,
                 created_at TEXT NOT NULL,
-                completed_at TEXT
+                completed_at TEXT,
+                lease_expires_at TEXT
             );
 
             CREATE INDEX IF NOT EXISTS idx_dispatches_watch ON dispatches(watch_id);
@@ -350,11 +358,19 @@ impl StateStore {
         }
 
         let dispatch_cols = table_columns(&self.conn, "dispatches")?;
-        if !dispatch_cols.contains("event") {
-            self.conn.execute(
+        for (col, ddl) in [
+            (
+                "event",
                 "ALTER TABLE dispatches ADD COLUMN event TEXT NOT NULL DEFAULT 'job.watch.completed'",
-                [],
-            )?;
+            ),
+            (
+                "lease_expires_at",
+                "ALTER TABLE dispatches ADD COLUMN lease_expires_at TEXT",
+            ),
+        ] {
+            if !dispatch_cols.contains(col) {
+                self.conn.execute(ddl, [])?;
+            }
         }
         Ok(())
     }
@@ -625,51 +641,6 @@ impl StateStore {
         })
     }
 
-    /// Looks up recent `Done` history entries (within `max_age_secs`) for the requested task IDs.
-    pub fn find_recent_history_tasks(
-        &self,
-        task_ids: &[u64],
-        max_age_secs: i64,
-    ) -> Result<BTreeMap<u64, PueueTaskInfo>> {
-        let cutoff = (Utc::now() - ChronoDuration::seconds(max_age_secs)).to_rfc3339();
-        let mut out = BTreeMap::new();
-        for &tid in task_ids {
-            let row = self
-                .conn
-                .query_row(
-                    r#"
-                    SELECT group_name, label, path, result, exit_code, spawn_error,
-                           enqueued_at, start_time, end_time, command, recorded_at
-                    FROM history
-                    WHERE task_id = ?1 AND recorded_at >= ?2
-                    ORDER BY seq DESC
-                    LIMIT 1
-                    "#,
-                    params![tid as i64, &cutoff],
-                    |row| {
-                        Ok((
-                            row.get::<_, Option<String>>(0)?,
-                            row.get::<_, Option<String>>(1)?,
-                            row.get::<_, Option<String>>(2)?,
-                            row.get::<_, String>(3)?,
-                            row.get::<_, Option<i32>>(4)?,
-                            row.get::<_, Option<String>>(5)?,
-                            row.get::<_, Option<String>>(6)?,
-                            row.get::<_, Option<String>>(7)?,
-                            row.get::<_, Option<String>>(8)?,
-                            row.get::<_, Option<String>>(9)?,
-                        ))
-                    },
-                )
-                .optional()?;
-
-            if let Some(tuple) = row {
-                out.insert(tid, history_tuple_to_task_info(tid, tuple));
-            }
-        }
-        Ok(out)
-    }
-
     pub fn create_watcher(
         &mut self,
         hook_alias: &str,
@@ -679,6 +650,9 @@ impl StateStore {
         log_tail_lines: u32,
     ) -> Result<WatcherRecord> {
         validate_alias(hook_alias)?;
+        if let Some(ref lbl) = label {
+            reject_control_chars("watch label", lbl)?;
+        }
         if task_ids.is_empty() {
             bail!("watch requires at least one task id");
         }
@@ -890,7 +864,7 @@ impl StateStore {
     }
 
     /// Atomically evaluates active watchers inside a `BEGIN IMMEDIATE` SQLite transaction
-    /// and claims dispatches (`state = 'dispatching'` with lease) so concurrent callbacks
+    /// and claims dispatches (with per-dispatch `lease_expires_at`) so concurrent callbacks
     /// can NEVER double-fire and `pueue reset` ID reuse cannot falsely trigger from stale history.
     pub fn claim_triggered_dispatches(
         &mut self,
@@ -1006,19 +980,18 @@ impl StateStore {
                             "UPDATE watchers SET state = 'dispatching', lease_expires_at = ?1, delivery_status = 'pending', updated_at = ?2, fired_at = ?2, last_outcome = ?3 WHERE id = ?4 AND state = 'active'",
                             params![&lease_str, &now_str, &outcome, &watcher.id],
                         )?;
-                        if updated == 1
-                            && let Some(c) = create_dispatch_claim(
+                        if updated == 1 {
+                            claimed.push(create_dispatch_claim(
                                 &tx,
                                 now,
                                 &now_str,
+                                &lease_str,
                                 watcher.clone(),
                                 event,
                                 outcome,
                                 by_id,
                                 task_infos,
-                            )?
-                        {
-                            claimed.push(c);
+                            )?);
                         }
                     }
                 }
@@ -1039,19 +1012,18 @@ impl StateStore {
                             "UPDATE watchers SET state = 'dispatching', lease_expires_at = ?1, delivery_status = 'pending', updated_at = ?2, fired_at = ?2, last_outcome = ?3 WHERE id = ?4 AND state = 'active'",
                             params![&lease_str, &now_str, &outcome, &watcher.id],
                         )?;
-                        if updated == 1
-                            && let Some(c) = create_dispatch_claim(
+                        if updated == 1 {
+                            claimed.push(create_dispatch_claim(
                                 &tx,
                                 now,
                                 &now_str,
+                                &lease_str,
                                 watcher.clone(),
                                 event,
                                 outcome,
                                 by_id,
                                 task_infos,
-                            )?
-                        {
-                            claimed.push(c);
+                            )?);
                         }
                     }
                 }
@@ -1072,18 +1044,17 @@ impl StateStore {
                                 ("job.task.failed".to_string(), "failed".to_string())
                             };
                             last_outcome_seen = Some(outcome.clone());
-                            if let Some(c) = create_dispatch_claim(
+                            claimed.push(create_dispatch_claim(
                                 &tx,
                                 now,
                                 &now_str,
+                                &lease_str,
                                 watcher.clone(),
                                 event,
                                 outcome,
                                 Some(info.id),
                                 vec![info.clone()],
-                            )? {
-                                claimed.push(c);
-                            }
+                            )?);
                         }
                     }
                     let fired_count: i64 = tx.query_row(
@@ -1097,6 +1068,7 @@ impl StateStore {
                             params![&lease_str, &now_str, last_outcome_seen.as_deref(), &watcher.id],
                         )?;
                     } else if let Some(lo) = last_outcome_seen.as_deref() {
+                        // [R2-P1-2] Keep watcher `active` until ALL watched tasks have fired.
                         tx.execute(
                             "UPDATE watchers SET updated_at = ?1, last_outcome = ?2, delivery_status = 'pending' WHERE id = ?3",
                             params![&now_str, lo, &watcher.id],
@@ -1110,8 +1082,8 @@ impl StateStore {
         Ok(claimed)
     }
 
-    /// Persists the built JSON payload right before HTTP delivery so `watch retry` can resend
-    /// the exact payload even if the process crashes mid-flight.
+    /// Persists the complete JSON payload right before HTTP delivery so `watch retry` always
+    /// resends the full payload even after transient errors, hook expiry, or mid-flight crashes.
     pub fn store_dispatch_payload(&mut self, dispatch_id: i64, payload_json: &str) -> Result<()> {
         self.conn.execute(
             "UPDATE dispatches SET payload_json = ?1 WHERE id = ?2",
@@ -1142,7 +1114,8 @@ impl StateStore {
                 http_status = ?3,
                 attempts = ?4,
                 error = ?5,
-                completed_at = ?6
+                completed_at = ?6,
+                lease_expires_at = NULL
             WHERE id = ?7
             "#,
             params![
@@ -1165,15 +1138,17 @@ impl StateStore {
             .optional()?;
 
         if let Some(wid) = watch_id {
-            let cur_state: Option<String> = tx
+            let watcher_meta: Option<(String, String, String)> = tx
                 .query_row(
-                    "SELECT state FROM watchers WHERE id = ?1",
+                    "SELECT state, mode, task_ids_json FROM watchers WHERE id = ?1",
                     params![&wid],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .optional()?;
 
-            if let Some(st) = cur_state {
+            if let Some((st, mode_str, task_ids_json)) = watcher_meta
+                && st != "cancelled"
+            {
                 let pending_count: i64 = tx.query_row(
                     "SELECT COUNT(*) FROM dispatches WHERE watch_id = ?1 AND status = 'pending'",
                     params![&wid],
@@ -1185,28 +1160,53 @@ impl StateStore {
                     |row| row.get(0),
                 )?;
 
-                if st == "active" {
-                    tx.execute(
-                        "UPDATE watchers SET delivery_status = ?1, last_http_status = ?2, last_error = ?3, updated_at = ?4 WHERE id = ?5",
-                        params![status, http_status.map(i64::from), error, &now_str, &wid],
+                // [R2-P1-2] In `each` mode, keep watcher `active` until ALL watched tasks have fired.
+                let each_has_unfired = if mode_str == "each" {
+                    let task_ids: Vec<u64> =
+                        serde_json::from_str(&task_ids_json).unwrap_or_default();
+                    let fired_count: i64 = tx.query_row(
+                        "SELECT COUNT(*) FROM watcher_task_fires WHERE watch_id = ?1",
+                        params![&wid],
+                        |row| row.get(0),
                     )?;
-                } else if st == "dispatching" || st == "delivery_failed" {
-                    if pending_count > 0 {
-                        tx.execute(
-                            "UPDATE watchers SET delivery_status = 'pending', last_http_status = ?1, last_error = ?2, updated_at = ?3 WHERE id = ?4",
-                            params![http_status.map(i64::from), error, &now_str, &wid],
-                        )?;
+                    (fired_count as usize) < task_ids.len()
+                } else {
+                    false
+                };
+
+                if each_has_unfired {
+                    let eff_delivery = if pending_count > 0 {
+                        "pending"
                     } else if failed_count > 0 {
-                        tx.execute(
-                            "UPDATE watchers SET state = 'delivery_failed', lease_expires_at = NULL, delivery_status = 'failed', last_http_status = ?1, last_error = ?2, updated_at = ?3 WHERE id = ?4",
-                            params![http_status.map(i64::from), error, &now_str, &wid],
-                        )?;
+                        "failed"
                     } else {
-                        tx.execute(
-                            "UPDATE watchers SET state = 'delivered', lease_expires_at = NULL, delivery_status = 'delivered', last_http_status = ?1, last_error = NULL, updated_at = ?2 WHERE id = ?3",
-                            params![http_status.map(i64::from), &now_str, &wid],
-                        )?;
-                    }
+                        "delivered"
+                    };
+                    tx.execute(
+                        "UPDATE watchers SET state = 'active', delivery_status = ?1, last_http_status = ?2, last_error = ?3, updated_at = ?4 WHERE id = ?5",
+                        params![
+                            eff_delivery,
+                            http_status.map(i64::from),
+                            if eff_delivery == "delivered" { None } else { error },
+                            &now_str,
+                            &wid
+                        ],
+                    )?;
+                } else if pending_count > 0 {
+                    tx.execute(
+                        "UPDATE watchers SET state = 'dispatching', delivery_status = 'pending', last_http_status = ?1, last_error = ?2, updated_at = ?3 WHERE id = ?4",
+                        params![http_status.map(i64::from), error, &now_str, &wid],
+                    )?;
+                } else if failed_count > 0 {
+                    tx.execute(
+                        "UPDATE watchers SET state = 'delivery_failed', lease_expires_at = NULL, delivery_status = 'failed', last_http_status = ?1, last_error = ?2, updated_at = ?3 WHERE id = ?4",
+                        params![http_status.map(i64::from), error, &now_str, &wid],
+                    )?;
+                } else {
+                    tx.execute(
+                        "UPDATE watchers SET state = 'delivered', lease_expires_at = NULL, delivery_status = 'delivered', last_http_status = ?1, last_error = NULL, updated_at = ?2 WHERE id = ?3",
+                        params![http_status.map(i64::from), &now_str, &wid],
+                    )?;
                 }
             }
         }
@@ -1215,7 +1215,9 @@ impl StateStore {
         Ok(())
     }
 
-    /// [P1-5] Atomically claims failed dispatches or stale `dispatching` leases for redelivery.
+    /// [R2-P1-2] Atomically claims failed dispatches OR expired per-dispatch `pending` leases
+    /// (`d.lease_expires_at IS NOT NULL AND d.lease_expires_at <= ?now`), preventing any
+    /// double-delivery of in-flight dispatches in `Each` or other modes.
     pub fn claim_retryable_dispatches(
         &mut self,
         watch_id: Option<&str>,
@@ -1223,7 +1225,6 @@ impl StateStore {
         let now = Utc::now();
         let now_str = now.to_rfc3339();
         let lease_str = (now + ChronoDuration::seconds(DISPATCH_LEASE_SECS)).to_rfc3339();
-        let stale_cutoff = (now - ChronoDuration::seconds(DISPATCH_LEASE_SECS)).to_rfc3339();
 
         let tx = self
             .conn
@@ -1238,7 +1239,7 @@ impl StateStore {
               AND w.state != 'cancelled'
               AND (
                 d.status = 'failed'
-                OR (d.status = 'pending' AND (w.lease_expires_at IS NULL OR w.lease_expires_at <= ?2 OR d.created_at <= ?3))
+                OR (d.status = 'pending' AND d.lease_expires_at IS NOT NULL AND d.lease_expires_at <= ?2)
               )
             ORDER BY d.id ASC
             "#
@@ -1250,7 +1251,7 @@ impl StateStore {
             WHERE w.state != 'cancelled'
               AND (
                 d.status = 'failed'
-                OR (d.status = 'pending' AND (w.lease_expires_at IS NULL OR w.lease_expires_at <= ?1 OR d.created_at <= ?2))
+                OR (d.status = 'pending' AND d.lease_expires_at IS NOT NULL AND d.lease_expires_at <= ?1)
               )
             ORDER BY d.id ASC
             "#
@@ -1260,7 +1261,7 @@ impl StateStore {
             let mut stmt = tx.prepare(sql)?;
             let mut v = Vec::new();
             if let Some(wid) = watch_id {
-                let rows = stmt.query_map(params![wid, &now_str, &stale_cutoff], |row| {
+                let rows = stmt.query_map(params![wid, &now_str], |row| {
                     Ok((
                         row.get(0)?,
                         row.get(1)?,
@@ -1274,7 +1275,7 @@ impl StateStore {
                     v.push(r?);
                 }
             } else {
-                let rows = stmt.query_map(params![&now_str, &stale_cutoff], |row| {
+                let rows = stmt.query_map(params![&now_str], |row| {
                     Ok((
                         row.get(0)?,
                         row.get(1)?,
@@ -1295,21 +1296,21 @@ impl StateStore {
         for (dispatch_id, wid, hook_alias, event, outcome, payload_json) in candidates {
             let Some(hook) = load_hook_in_tx(&tx, &hook_alias)? else {
                 tx.execute(
-                    "UPDATE dispatches SET status = 'failed', error = 'hook not found', completed_at = ?1 WHERE id = ?2",
+                    "UPDATE dispatches SET status = 'failed', lease_expires_at = NULL, error = 'hook not found', completed_at = ?1 WHERE id = ?2",
                     params![&now_str, dispatch_id],
                 )?;
                 continue;
             };
             if hook.is_expired_at(now) {
                 tx.execute(
-                    "UPDATE dispatches SET status = 'failed', error = 'hook expired', completed_at = ?1 WHERE id = ?2",
+                    "UPDATE dispatches SET status = 'failed', lease_expires_at = NULL, error = 'hook expired', completed_at = ?1 WHERE id = ?2",
                     params![&now_str, dispatch_id],
                 )?;
                 continue;
             }
             tx.execute(
-                "UPDATE dispatches SET status = 'pending', error = NULL, completed_at = NULL WHERE id = ?1",
-                params![dispatch_id],
+                "UPDATE dispatches SET status = 'pending', lease_expires_at = ?1, error = NULL, completed_at = NULL WHERE id = ?2",
+                params![&lease_str, dispatch_id],
             )?;
             tx.execute(
                 "UPDATE watchers SET state = CASE WHEN state = 'active' THEN 'active' ELSE 'dispatching' END, lease_expires_at = ?1, delivery_status = 'pending', updated_at = ?2 WHERE id = ?3",
@@ -1335,67 +1336,25 @@ fn create_dispatch_claim(
     tx: &rusqlite::Transaction<'_>,
     now: DateTime<Utc>,
     now_str: &str,
+    lease_str: &str,
     watcher: WatcherRecord,
     event: String,
     outcome: String,
     triggered_by_task_id: Option<u64>,
     tasks: Vec<PueueTaskInfo>,
-) -> Result<Option<ClaimedDispatch>> {
-    let hook = load_hook_in_tx(tx, &watcher.hook_alias)?;
-    let Some(hook) = hook else {
-        tx.execute(
-            r#"
-            INSERT INTO dispatches (
-                watch_id, hook_alias, triggered_by_task_id, event, outcome, payload_json,
-                status, attempts, error, created_at, completed_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, '{}', 'failed', 0, 'hook not found', ?6, ?6)
-            "#,
-            params![
-                &watcher.id,
-                &watcher.hook_alias,
-                triggered_by_task_id.map(|v| v as i64),
-                &event,
-                &outcome,
-                now_str,
-            ],
-        )?;
-        tx.execute(
-            "UPDATE watchers SET state = 'delivery_failed', lease_expires_at = NULL, delivery_status = 'failed', last_error = 'hook not found', updated_at = ?1 WHERE id = ?2",
-            params![now_str, &watcher.id],
-        )?;
-        return Ok(None);
+) -> Result<ClaimedDispatch> {
+    let hook_state = match load_hook_in_tx(tx, &watcher.hook_alias)? {
+        None => ClaimHookState::Missing,
+        Some(hook) if hook.is_expired_at(now) => ClaimHookState::Expired,
+        Some(hook) => ClaimHookState::Ready(hook),
     };
-
-    if hook.is_expired_at(now) {
-        tx.execute(
-            r#"
-            INSERT INTO dispatches (
-                watch_id, hook_alias, triggered_by_task_id, event, outcome, payload_json,
-                status, attempts, error, created_at, completed_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, '{}', 'failed', 0, 'hook expired', ?6, ?6)
-            "#,
-            params![
-                &watcher.id,
-                &watcher.hook_alias,
-                triggered_by_task_id.map(|v| v as i64),
-                &event,
-                &outcome,
-                now_str,
-            ],
-        )?;
-        tx.execute(
-            "UPDATE watchers SET state = 'delivery_failed', lease_expires_at = NULL, delivery_status = 'failed', last_error = 'hook expired', updated_at = ?1 WHERE id = ?2",
-            params![now_str, &watcher.id],
-        )?;
-        return Ok(None);
-    }
 
     tx.execute(
         r#"
         INSERT INTO dispatches (
             watch_id, hook_alias, triggered_by_task_id, event, outcome, payload_json,
-            status, attempts, created_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, '{}', 'pending', 0, ?6)
+            status, attempts, created_at, lease_expires_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, '{}', 'pending', 0, ?6, ?7)
         "#,
         params![
             &watcher.id,
@@ -1404,20 +1363,21 @@ fn create_dispatch_claim(
             &event,
             &outcome,
             now_str,
+            lease_str,
         ],
     )?;
     let dispatch_id = tx.last_insert_rowid();
 
-    Ok(Some(ClaimedDispatch {
+    Ok(ClaimedDispatch {
         dispatch_id,
         watcher,
-        hook,
+        hook_state,
         event,
         outcome,
         triggered_by_task_id,
         fired_at: now_str.to_string(),
         tasks,
-    }))
+    })
 }
 
 fn load_hook_in_tx(tx: &rusqlite::Transaction<'_>, alias: &str) -> Result<Option<HookRecord>> {

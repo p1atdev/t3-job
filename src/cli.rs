@@ -315,6 +315,7 @@ pub struct WatchAddArgs {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct HookStdinJson {
     #[serde(alias = "webhook_url")]
     url: String,
@@ -568,36 +569,59 @@ fn cmd_history(ctx: &AppContext, limit_raw: Option<&str>) -> Result<i32> {
         return Ok(0);
     }
 
-    // [P1-7] When T3_JOB_HISTORY_FILE / RACING_JOB_HISTORY_FILE is explicitly overridden,
-    // read that JSONL file directly with O_NOFOLLOW + regular-file + tail cap.
+    // [P1-7 & R2-P2-1] When T3_JOB_HISTORY_FILE / RACING_JOB_HISTORY_FILE is explicitly overridden,
+    // inspect via symlink_metadata so dangling symlinks are fail-closed rejected.
     if ctx.paths.history_path_overridden {
-        if !ctx.paths.history_path.exists() {
-            println!("No job history yet ({})", ctx.paths.history_path.display());
-            return Ok(0);
-        }
-        for line in read_secure_tail_lines(&ctx.paths.history_path, limit)? {
-            println!("{line}");
-        }
-        return Ok(0);
+        return print_history_file(&ctx.paths.history_path, limit);
     }
 
-    if ctx.paths.db_path.exists() {
-        let store = ctx.open_store()?;
-        let rows = store.read_history(limit)?;
-        if !rows.is_empty() {
-            for r in rows {
-                println!("{}", serde_json::to_string(&r)?);
+    match std::fs::symlink_metadata(&ctx.paths.db_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!(
+                    "refusing to open symlinked database: {}",
+                    ctx.paths.db_path.display()
+                );
             }
-            return Ok(0);
+            let store = ctx.open_store()?;
+            let rows = store.read_history(limit)?;
+            if !rows.is_empty() {
+                for r in rows {
+                    println!("{}", serde_json::to_string(&r)?);
+                }
+                return Ok(0);
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format!("failed to inspect {}", ctx.paths.db_path.display()));
         }
     }
 
-    if !ctx.paths.history_path.exists() {
-        println!("No job history yet ({})", ctx.paths.history_path.display());
-        return Ok(0);
-    }
+    print_history_file(&ctx.paths.history_path, limit)
+}
 
-    for line in read_secure_tail_lines(&ctx.paths.history_path, limit)? {
+fn print_history_file(path: &std::path::Path, limit: usize) -> Result<i32> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            println!("No job history yet ({})", path.display());
+            return Ok(0);
+        }
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format!("failed to inspect history file {}", path.display()));
+        }
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!(
+                    "refusing to read symlinked history file: {}",
+                    path.display()
+                );
+            }
+        }
+    }
+    for line in read_secure_tail_lines(path, limit)? {
         println!("{line}");
     }
     Ok(0)

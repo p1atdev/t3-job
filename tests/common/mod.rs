@@ -235,6 +235,7 @@ pub struct RecordedRequest {
 pub struct QueuedResponse {
     pub status: u16,
     pub location: Option<String>,
+    pub delay_ms: u64,
 }
 
 pub struct MockHttpServer {
@@ -272,7 +273,11 @@ impl MockHttpServer {
                                 .unwrap_or(QueuedResponse {
                                     status: 200,
                                     location: None,
+                                    delay_ms: 0,
                                 });
+                            if q.delay_ms > 0 {
+                                thread::sleep(std::time::Duration::from_millis(q.delay_ms));
+                            }
                             let reason = match q.status {
                                 200 => "OK",
                                 302 => "Found",
@@ -328,8 +333,18 @@ impl MockHttpServer {
             q.push_back(QueuedResponse {
                 status: c,
                 location: None,
+                delay_ms: 0,
             });
         }
+    }
+
+    pub fn queue_delayed_status(&self, status: u16, delay_ms: u64) {
+        let mut q = self.responses.lock().unwrap();
+        q.push_back(QueuedResponse {
+            status,
+            location: None,
+            delay_ms,
+        });
     }
 
     pub fn queue_redirect(&self, location: &str) {
@@ -337,6 +352,7 @@ impl MockHttpServer {
         q.push_back(QueuedResponse {
             status: 302,
             location: Some(location.to_string()),
+            delay_ms: 0,
         });
     }
 }

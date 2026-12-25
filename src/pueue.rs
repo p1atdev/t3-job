@@ -10,7 +10,7 @@ use chrono::DateTime;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::config::{Config, validate_env_key};
+use crate::config::{Config, reject_control_chars, validate_env_key};
 
 pub const DEFAULT_PUEUE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -117,18 +117,14 @@ pub fn prepare_pueue_add(config: &Config, req: &SubmitRequest) -> Result<Prepare
         );
     }
 
-    if let Some(label) = &req.label
-        && label.contains('\0')
-    {
-        bail!("label must not contain NUL bytes");
+    if let Some(label) = &req.label {
+        reject_control_chars("label", label)?;
     }
-    if let Some(delay) = &req.delay
-        && (delay.starts_with('-')
-            || delay.contains('\n')
-            || delay.contains('\r')
-            || delay.contains('\0'))
-    {
-        bail!("invalid --delay value (must not start with '-' or contain newlines/NUL)");
+    if let Some(delay) = &req.delay {
+        if delay.starts_with('-') {
+            bail!("invalid --delay value (must not start with '-')");
+        }
+        reject_control_chars("--delay", delay)?;
     }
 
     let profile = if let Some(pname) = &req.profile {
@@ -178,25 +174,19 @@ pub fn prepare_pueue_add(config: &Config, req: &SubmitRequest) -> Result<Prepare
     for (k, v) in &config.default_env {
         validate_env_key(k)?;
         let effective = std::env::var(k).unwrap_or_else(|_| v.clone());
-        if effective.contains('\0') {
-            bail!("environment variable value for '{k}' must not contain NUL bytes");
-        }
+        reject_control_chars(&format!("default_env.{k}"), &effective)?;
         env_map.insert(k.clone(), effective);
     }
     if let Some(prof) = profile {
         for (k, v) in &prof.env {
             validate_env_key(k)?;
-            if v.contains('\0') {
-                bail!("profile environment variable value for '{k}' must not contain NUL bytes");
-            }
+            reject_control_chars(&format!("profile env '{k}'"), v)?;
             env_map.insert(k.clone(), v.clone());
         }
     }
     for (k, v) in &req.env {
         validate_env_key(k)?;
-        if v.contains('\0') {
-            bail!("environment variable value for '{k}' must not contain NUL bytes");
-        }
+        reject_control_chars(&format!("env '{k}'"), v)?;
         if k == "CUDA_VISIBLE_DEVICES" && group_cfg.hide_cuda && !req.allow_gpu {
             bail!(
                 "refusing to set CUDA_VISIBLE_DEVICES on CPU group '{group_name}' without --allow-gpu"

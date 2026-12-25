@@ -6,12 +6,12 @@ use serde::Serialize;
 
 use crate::pueue::{DoneResult, PueueClient, PueueTaskInfo, TaskLifecycle};
 use crate::store::{
-    ClaimedDispatch, HistoryRecord, MAX_LOG_TAIL_LINES, StateStore, WatchMode, WatcherRecord,
+    ClaimHookState, ClaimedDispatch, HistoryRecord, MAX_LOG_TAIL_LINES, StateStore, WatchMode,
+    WatcherRecord,
 };
 use crate::webhook::{DeliveryOutcome, WebhookClient};
 
 pub const MAX_FAILED_LOG_BYTES: usize = 8192;
-const RECENT_HISTORY_WINDOW_SECS: i64 = 600;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct WebhookPayload {
@@ -78,8 +78,9 @@ pub struct WatchSpec<'a> {
     pub log_tail_lines: u32,
 }
 
-/// Registers a watcher after verifying `pueue status --json` succeeds and every requested
-/// task ID exists in `pueue` (or recent `history`), then immediately checks for race-free dispatch.
+/// [R2-P1-1] Registers a watcher after verifying `pueue status --json` succeeds and EVERY
+/// requested task ID currently exists in `pueue status`, then immediately evaluates for
+/// race-free dispatch without ever referencing pre-existing history.
 pub fn add_watch_and_evaluate(
     store: &mut StateStore,
     pueue: &PueueClient,
@@ -90,30 +91,15 @@ pub fn add_watch_and_evaluate(
         bail!("watch requires at least one task id");
     }
 
-    // [P1-5] Never swallow pueue status errors on watch add; verify every task ID exists.
     let mut eval_tasks = pueue.status_json()?.tasks;
-    let missing_live: Vec<u64> = spec
+    let unknown: Vec<u64> = spec
         .task_ids
         .iter()
         .copied()
         .filter(|id| !eval_tasks.contains_key(id))
         .collect();
-    if !missing_live.is_empty() {
-        let recent = store.find_recent_history_tasks(&missing_live, RECENT_HISTORY_WINDOW_SECS)?;
-        let mut unknown = Vec::new();
-        for id in missing_live {
-            if let Some(info) = recent.get(&id) {
-                eval_tasks.insert(id, info.clone());
-            } else {
-                unknown.push(id);
-            }
-        }
-        if !unknown.is_empty() {
-            bail!(
-                "task ID(s) not found in pueue status or recent history: {:?}",
-                unknown
-            );
-        }
+    if !unknown.is_empty() {
+        bail!("task ID(s) not found in pueue status: {:?}", unknown);
     }
 
     let watcher = store.create_watcher(
@@ -125,7 +111,7 @@ pub fn add_watch_and_evaluate(
     )?;
 
     // Re-query live status after watcher insert to close the narrow window between
-    // pre-check and DB insert, falling back to `eval_tasks` for any just-cleaned task.
+    // pre-check and DB insert, keeping `eval_tasks` as fallback if cleaned concurrently.
     if let Ok(fresh) = pueue.status_json() {
         for (id, info) in fresh.tasks {
             eval_tasks.insert(id, info);
@@ -135,7 +121,6 @@ pub fn add_watch_and_evaluate(
     let claimed = store.claim_triggered_dispatches(&eval_tasks, Some(&watcher.id), None)?;
     let immediate_dispatches = execute_dispatches(store, pueue, webhook, claimed);
 
-    // Re-read watcher so returned state reflects whether it already dispatched/delivered.
     let updated_watcher = store.get_watcher(&watcher.id)?.unwrap_or(watcher);
 
     Ok(WatchAddResult {
@@ -144,7 +129,8 @@ pub fn add_watch_and_evaluate(
     })
 }
 
-/// Retries failed or stale-lease dispatches (optionally filtered to a single `watch_id`).
+/// Retries failed or expired-lease dispatches (optionally filtered to a single `watch_id`).
+/// Refuses to transmit empty/incomplete `"{}"` payloads.
 pub fn retry_failed_dispatches(
     store: &mut StateStore,
     webhook: &WebhookClient,
@@ -154,6 +140,30 @@ pub fn retry_failed_dispatches(
     let mut summaries = Vec::with_capacity(items.len());
 
     for item in items {
+        if !is_complete_payload_json(&item.payload_json) {
+            let err_msg = "stored dispatch payload is incomplete; refusing to send empty payload";
+            let _ = store.finalize_dispatch(
+                item.dispatch_id,
+                &item.payload_json,
+                false,
+                None,
+                0,
+                Some(err_msg),
+            );
+            summaries.push(DispatchSummary {
+                dispatch_id: item.dispatch_id,
+                watch_id: item.watch_id,
+                hook_alias: item.hook.alias,
+                event: item.event,
+                outcome: item.outcome,
+                delivered: false,
+                http_status: None,
+                attempts: 0,
+                error: Some(err_msg.to_string()),
+            });
+            continue;
+        }
+
         let delivery = webhook.send(
             &item.hook,
             &item.event,
@@ -183,6 +193,16 @@ pub fn retry_failed_dispatches(
     }
 
     Ok(summaries)
+}
+
+fn is_complete_payload_json(raw: &str) -> bool {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return false;
+    };
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    obj.contains_key("dispatch_id") && obj.contains_key("event") && obj.contains_key("tasks")
 }
 
 /// Handles `pueued` daemon callback: `t3-job callback <task_id> [exit_code]`.
@@ -291,17 +311,42 @@ fn execute_dispatches(
     let mut summaries = Vec::with_capacity(claimed.len());
 
     for item in claimed {
+        // [R2-P1-2] ALWAYS construct and persist the complete WebhookPayload before checking
+        // hook availability or sending HTTP, so `watch retry` after hook renewal has the full payload.
         let payload = build_payload(&item, pueue);
         let payload_json = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
         let _ = store.store_dispatch_payload(item.dispatch_id, &payload_json);
 
-        let delivery: DeliveryOutcome = webhook.send(
-            &item.hook,
-            &item.event,
-            &item.watcher.id,
-            item.dispatch_id,
-            payload_json.as_bytes(),
-        );
+        let (hook_alias, delivery): (String, DeliveryOutcome) = match &item.hook_state {
+            ClaimHookState::Ready(hook) => (
+                hook.alias.clone(),
+                webhook.send(
+                    hook,
+                    &item.event,
+                    &item.watcher.id,
+                    item.dispatch_id,
+                    payload_json.as_bytes(),
+                ),
+            ),
+            ClaimHookState::Missing => (
+                item.watcher.hook_alias.clone(),
+                DeliveryOutcome {
+                    delivered: false,
+                    http_status: None,
+                    attempts: 0,
+                    error: Some("hook not found".to_string()),
+                },
+            ),
+            ClaimHookState::Expired => (
+                item.watcher.hook_alias.clone(),
+                DeliveryOutcome {
+                    delivered: false,
+                    http_status: None,
+                    attempts: 0,
+                    error: Some("hook expired".to_string()),
+                },
+            ),
+        };
 
         let _ = store.finalize_dispatch(
             item.dispatch_id,
@@ -315,7 +360,7 @@ fn execute_dispatches(
         summaries.push(DispatchSummary {
             dispatch_id: item.dispatch_id,
             watch_id: item.watcher.id,
-            hook_alias: item.hook.alias,
+            hook_alias,
             event: item.event,
             outcome: item.outcome,
             delivered: delivery.delivered,

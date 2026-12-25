@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::fs_sec::{current_uid, default_xdg_dir, read_config_file_utf8};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GroupConfig {
     pub parallel: u32,
     #[serde(default)]
@@ -20,6 +21,7 @@ fn default_true() -> bool {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProfileConfig {
     pub group: Option<String>,
     pub cwd: Option<PathBuf>,
@@ -28,6 +30,7 @@ pub struct ProfileConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default = "default_group_name")]
     pub default_group: String,
@@ -162,7 +165,11 @@ impl Config {
                 return Err(e)
                     .with_context(|| format!("failed to inspect config {}", path.display()));
             }
-            Ok(_) => {}
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    bail!("refusing to load symlinked config file: {}", path.display());
+                }
+            }
         }
         let raw = read_config_file_utf8(path)?;
         let cfg: Config = toml::from_str(&raw)
@@ -189,9 +196,7 @@ impl Config {
         }
         for (key, val) in &self.default_env {
             validate_env_key(key)?;
-            if val.contains('\0') {
-                bail!("default_env value for '{key}' must not contain NUL bytes");
-            }
+            reject_control_chars(&format!("default_env.{key}"), val)?;
         }
         for (pname, profile) in &self.profiles {
             if let Some(g) = &profile.group
@@ -201,9 +206,7 @@ impl Config {
             }
             for (key, val) in &profile.env {
                 validate_env_key(key)?;
-                if val.contains('\0') {
-                    bail!("profile '{pname}' env value for '{key}' must not contain NUL bytes");
-                }
+                reject_control_chars(&format!("profiles.{pname}.env.{key}"), val)?;
             }
         }
         Ok(())
@@ -283,13 +286,19 @@ pub fn validate_env_key(key: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn parse_env_assignment(raw: &str) -> Result<(String, String)> {
-    if raw.contains('\0') {
-        bail!("environment assignment must not contain NUL bytes");
+/// Rejects any Unicode/ASCII control character (C0 including NUL/LF/CR/TAB/ESC, DEL, and C1).
+pub fn reject_control_chars(field: &str, val: &str) -> Result<()> {
+    if val.chars().any(char::is_control) {
+        bail!("{field} must not contain control characters");
     }
+    Ok(())
+}
+
+pub fn parse_env_assignment(raw: &str) -> Result<(String, String)> {
     let Some((k, v)) = raw.split_once('=') else {
         bail!("invalid --env '{raw}' (expected KEY=VALUE)");
     };
     validate_env_key(k)?;
+    reject_control_chars(&format!("--env '{k}'"), v)?;
     Ok((k.to_string(), v.to_string()))
 }
