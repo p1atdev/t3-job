@@ -78,9 +78,14 @@ pub struct WatchSpec<'a> {
     pub log_tail_lines: u32,
 }
 
-/// [R2-P1-1] Registers a watcher after verifying `pueue status --json` succeeds and EVERY
-/// requested task ID currently exists in `pueue status`, then immediately evaluates for
-/// race-free dispatch without ever referencing pre-existing history.
+/// Registers a watcher after verifying all task IDs exist in `pueue status`.
+///
+/// Immediately evaluates for race-free dispatch without referencing pre-existing history.
+///
+/// # Errors
+///
+/// Returns an error if `spec.task_ids` is empty, `pueue status` fails, any task ID is missing,
+/// or storing/evaluating the watcher fails.
 pub fn add_watch_and_evaluate(
     store: &mut StateStore,
     pueue: &PueueClient,
@@ -99,7 +104,7 @@ pub fn add_watch_and_evaluate(
         .filter(|id| !eval_tasks.contains_key(id))
         .collect();
     if !unknown.is_empty() {
-        bail!("task ID(s) not found in pueue status: {:?}", unknown);
+        bail!("task ID(s) not found in pueue status: {unknown:?}");
     }
 
     let watcher = store.create_watcher(
@@ -130,7 +135,12 @@ pub fn add_watch_and_evaluate(
 }
 
 /// Retries failed or expired-lease dispatches (optionally filtered to a single `watch_id`).
+///
 /// Refuses to transmit empty/incomplete `"{}"` payloads.
+///
+/// # Errors
+///
+/// Returns an error if claiming retryable dispatches from SQLite fails.
 pub fn retry_failed_dispatches(
     store: &mut StateStore,
     webhook: &WebhookClient,
@@ -206,6 +216,10 @@ fn is_complete_payload_json(raw: &str) -> bool {
 }
 
 /// Handles `pueued` daemon callback: `t3-job callback <task_id> [exit_code]`.
+///
+/// # Errors
+///
+/// Returns an error if recording history or claiming triggered dispatches fails.
 pub fn handle_pueue_callback(
     store: &mut StateStore,
     pueue: &PueueClient,

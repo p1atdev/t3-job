@@ -57,7 +57,7 @@ install -m 0600 ops/config.toml.example ~/.config/t3-job/config.toml
 
 If `~/.config/t3-job/config.toml` is absent, safe defaults (`gpu:1`, `cpu-heavy:1`, `cpu-light:2`, `default:1`) are used automatically.
 
-> **Unified GPU lock**: To share one GPU lock file across `t3-job` and legacy scripts, set `gpu_lock_path` in `~/.config/t3-job/config.toml` (e.g. `"/run/user/1000/t3-job-gpu.lock"`). Environment override precedence is `T3_JOB_GPU_LOCK` > `RACING_GPU_LOCK` > `config.gpu_lock_path` > `${XDG_RUNTIME_DIR:-/run/user/<uid>}/t3-job-gpu.lock`.
+> **GPU lock**: To customize the shared GPU lock file path, set `gpu_lock_path` in `~/.config/t3-job/config.toml` (e.g. `"/run/user/1000/t3-job-gpu.lock"`) or pass `T3_JOB_GPU_LOCK`. Override precedence is `T3_JOB_GPU_LOCK` > `config.gpu_lock_path` > `${XDG_RUNTIME_DIR:-/run/user/<uid>}/t3-job-gpu.lock`.
 
 ### Configure `pueued`
 
@@ -192,22 +192,3 @@ t3-job start gpu
 t3-job clean
 t3-job history 20
 ```
-
----
-
-## Migrating from `racing-job`
-
-`t3-job` is command-compatible with `racing-job` (`submit`, `status`, `log`, `follow`, `wait`, `kill`, `pause`, `start`, `clean`, `history`, `setup-groups`) and natively falls back to `RACING_GPU_LOCK` and `RACING_JOB_HISTORY_FILE` when `T3_JOB_GPU_LOCK` / `T3_JOB_HISTORY_FILE` are unset.
-
-To unify GPU locking across `t3-job` and legacy scripts, configure `gpu_lock_path` in `~/.config/t3-job/config.toml` (and optionally set `[default_env] UV_CACHE_DIR = "/home/<user>/.cache/uv"`). Then replace `~/.local/bin/racing-job` with a thin shim once `t3-job` is installed:
-
-```bash
-#!/usr/bin/env bash
-set -euo pipefail
-export T3_JOB_GPU_LOCK="${RACING_GPU_LOCK:-${T3_JOB_GPU_LOCK:-${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/racing-gpu-train.lock}}"
-export T3_JOB_HISTORY_FILE="${RACING_JOB_HISTORY_FILE:-${T3_JOB_HISTORY_FILE:-${XDG_STATE_HOME:-$HOME/.local/state}/racing-jobs/history.jsonl}}"
-export UV_CACHE_DIR="${UV_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/uv}"
-exec t3-job "$@"
-```
-
-Switch `pueue.yml`'s `daemon.callback` from `racing-pueue-callback {{ id }} {{ exit_code }}` to `t3-job callback {{ id }} {{ exit_code }}` during an idle queue window.

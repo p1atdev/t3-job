@@ -7,7 +7,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::AppContext;
-use crate::pueue::{SubmitRequest, prepare_pueue_add};
+use crate::pueue::{DoneResult, PreparedPueueAdd, SubmitRequest, prepare_pueue_add};
 use crate::security::{SecretString, SignatureEncoding};
 use crate::store::{DEFAULT_LOG_TAIL_LINES, HookUpsertParams, WatchMode};
 use crate::watcher::{WatchSpec, add_watch_and_evaluate, retry_failed_dispatches};
@@ -21,6 +21,11 @@ const MIN_MCP_LOG_BYTES: usize = 64;
 const MAX_MCP_LOG_BYTES: usize = 65_536;
 const DEFAULT_MCP_LOG_BYTES: usize = 16_384;
 
+/// Runs the stdio JSON-RPC 2.0 MCP server until EOF.
+///
+/// # Errors
+///
+/// Returns an error if reading from stdin or writing responses to stdout fails.
 pub fn run_stdio_server(ctx: &AppContext) -> Result<()> {
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -54,7 +59,7 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result
         }
 
         if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
-            let chunk = &avail[..=pos];
+            let chunk = avail.get(..=pos).unwrap_or(avail);
             if !exceeded {
                 if buf.len() + chunk.len() > max_bytes {
                     exceeded = true;
@@ -69,21 +74,25 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result
             }
             let s = String::from_utf8_lossy(&buf).into_owned();
             return Ok(LineRead::Line(s));
-        } else {
-            let len = avail.len();
-            if !exceeded {
-                if buf.len() + len > max_bytes {
-                    exceeded = true;
-                    buf.clear();
-                } else {
-                    buf.extend_from_slice(avail);
-                }
-            }
-            reader.consume(len);
         }
+        let len = avail.len();
+        if !exceeded {
+            if buf.len() + len > max_bytes {
+                exceeded = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(avail);
+            }
+        }
+        reader.consume(len);
     }
 }
 
+/// Serves newline-delimited JSON-RPC 2.0 MCP requests over arbitrary buffered I/O.
+///
+/// # Errors
+///
+/// Returns an error if reading from `reader` or writing responses to `writer` fails.
 pub fn serve_io<R: BufRead, W: Write>(
     ctx: &AppContext,
     reader: &mut R,
@@ -94,7 +103,7 @@ pub fn serve_io<R: BufRead, W: Write>(
             LineRead::Eof => break,
             LineRead::TooLong => {
                 let resp = jsonrpc_error(
-                    Value::Null,
+                    &Value::Null,
                     -32600,
                     "invalid request: message exceeds 1 MiB line limit",
                 );
@@ -112,7 +121,7 @@ pub fn serve_io<R: BufRead, W: Write>(
         let msg: Value = match serde_json::from_str(trimmed) {
             Ok(v) => v,
             Err(err) => {
-                let resp = jsonrpc_error(Value::Null, -32700, &format!("parse error: {err}"));
+                let resp = jsonrpc_error(&Value::Null, -32700, &format!("parse error: {err}"));
                 write_json_line(writer, &resp)?;
                 continue;
             }
@@ -136,7 +145,7 @@ fn handle_message(ctx: &AppContext, msg: &Value) -> Option<Value> {
     // [P2-3] Non-object JSON values must receive JSON-RPC -32600 Invalid Request.
     let Some(obj) = msg.as_object() else {
         return Some(jsonrpc_error(
-            Value::Null,
+            &Value::Null,
             -32600,
             "invalid request: expected JSON object",
         ));
@@ -145,7 +154,7 @@ fn handle_message(ctx: &AppContext, msg: &Value) -> Option<Value> {
     let id = obj.get("id").cloned();
     let Some(method) = obj.get("method").and_then(Value::as_str) else {
         return Some(jsonrpc_error(
-            id.unwrap_or(Value::Null),
+            &id.unwrap_or(Value::Null),
             -32600,
             "invalid request: missing method",
         ));
@@ -157,7 +166,7 @@ fn handle_message(ctx: &AppContext, msg: &Value) -> Option<Value> {
     let params = obj
         .get("params")
         .cloned()
-        .unwrap_or(Value::Object(Default::default()));
+        .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
 
     let resp = match method {
         "initialize" => {
@@ -167,8 +176,8 @@ fn handle_message(ctx: &AppContext, msg: &Value) -> Option<Value> {
                 .filter(|v| SUPPORTED_PROTOCOL_VERSIONS.contains(v))
                 .unwrap_or(DEFAULT_PROTOCOL_VERSION);
             jsonrpc_ok(
-                req_id,
-                json!({
+                &req_id,
+                &json!({
                     "protocolVersion": negotiated,
                     "capabilities": {
                         "tools": {}
@@ -181,15 +190,15 @@ fn handle_message(ctx: &AppContext, msg: &Value) -> Option<Value> {
                 }),
             )
         }
-        "ping" => jsonrpc_ok(req_id, json!({})),
-        "tools/list" => jsonrpc_ok(req_id, json!({ "tools": tool_definitions() })),
-        "tools/call" => handle_tools_call(ctx, req_id, &params),
-        _ => jsonrpc_error(req_id, -32601, &format!("method not found: {method}")),
+        "ping" => jsonrpc_ok(&req_id, &json!({})),
+        "tools/list" => jsonrpc_ok(&req_id, &json!({ "tools": tool_definitions() })),
+        "tools/call" => handle_tools_call(ctx, &req_id, &params),
+        _ => jsonrpc_error(&req_id, -32601, &format!("method not found: {method}")),
     };
     Some(resp)
 }
 
-fn handle_tools_call(ctx: &AppContext, req_id: Value, params: &Value) -> Value {
+fn handle_tools_call(ctx: &AppContext, req_id: &Value, params: &Value) -> Value {
     let Some(name) = params.get("name").and_then(Value::as_str) else {
         return jsonrpc_error(req_id, -32602, "missing tool name");
     };
@@ -213,7 +222,7 @@ fn handle_tools_call(ctx: &AppContext, req_id: Value, params: &Value) -> Value {
             let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string());
             jsonrpc_ok(
                 req_id,
-                json!({
+                &json!({
                     "content": [{ "type": "text", "text": text }],
                     "isError": false
                 }),
@@ -221,7 +230,7 @@ fn handle_tools_call(ctx: &AppContext, req_id: Value, params: &Value) -> Value {
         }
         Err(err) => jsonrpc_ok(
             req_id,
-            json!({
+            &json!({
                 "content": [{ "type": "text", "text": err.to_string() }],
                 "isError": true
             }),
@@ -259,6 +268,10 @@ struct JobSpecInput {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "flat JSON input schema for MCP job_submit tool"
+)]
 struct JobSubmitInput {
     #[serde(default)]
     jobs: Option<Vec<JobSpecInput>>,
@@ -300,38 +313,20 @@ struct JobSubmitInput {
 
 fn tool_job_submit(ctx: &AppContext, args: Value) -> Result<Value> {
     let input: JobSubmitInput = serde_json::from_value(args)?;
-    let specs: Vec<JobSpecInput> = match (input.jobs, input.command) {
-        (Some(jobs), None) => {
-            if jobs.is_empty() {
-                bail!("jobs array must contain at least one job");
-            }
-            jobs
-        }
-        (None, Some(cmd)) => vec![JobSpecInput {
-            command: cmd,
-            group: input.group,
-            profile: input.profile,
-            label: input.label,
-            after: input.after,
-            cwd: input.cwd,
-            priority: input.priority,
-            delay: input.delay,
-            stashed: input.stashed,
-            allow_gpu: input.allow_gpu,
-            no_gpu_lock: input.no_gpu_lock,
-            env: input.env,
-        }],
-        (Some(_), Some(_)) => bail!("provide either `jobs` or `command`, not both"),
-        (None, None) => bail!("missing required `command` or `jobs`"),
-    };
+    let hook_alias = input.hook_alias.clone();
+    let watch_mode_raw = input.watch_mode.clone();
+    let watch_label = input.watch_label.clone();
+    let log_tail_lines = input.log_tail_lines;
+    let dry_run = input.dry_run;
+    let specs = resolve_submit_specs(input)?;
 
-    let watch_mode = match input.watch_mode.as_deref() {
+    let watch_mode = match watch_mode_raw.as_deref() {
         Some(m) => WatchMode::parse(m)?,
         None => WatchMode::AllOrFail,
     };
 
     // Validate hook alias before submitting any tasks.
-    if let Some(ref alias) = input.hook_alias {
+    if let Some(alias) = &hook_alias {
         let store = ctx.open_store()?;
         let hooks = store.list_hooks()?;
         match hooks.iter().find(|h| h.alias == *alias) {
@@ -341,32 +336,8 @@ fn tool_job_submit(ctx: &AppContext, args: Value) -> Result<Value> {
         }
     }
 
-    // Prepare and validate all jobs up front before submitting any.
-    let mut prepared_list = Vec::with_capacity(specs.len());
-    for spec in &specs {
-        let req = SubmitRequest {
-            group: spec.group.clone(),
-            profile: spec.profile.clone(),
-            label: spec.label.clone(),
-            after: spec.after.clone(),
-            cwd: spec.cwd.as_ref().map(PathBuf::from),
-            priority: spec.priority,
-            delay: spec.delay.clone(),
-            stashed: spec.stashed,
-            allow_gpu: spec.allow_gpu,
-            no_gpu_lock: spec.no_gpu_lock,
-            env: spec
-                .env
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect(),
-            command: spec.command.clone(),
-            dry_run: input.dry_run,
-        };
-        prepared_list.push(prepare_pueue_add(&ctx.config, &req)?);
-    }
-
-    if input.dry_run {
+    let prepared_list = prepare_submit_batch(ctx, &specs, dry_run)?;
+    if dry_run {
         let planned: Vec<Value> = prepared_list
             .iter()
             .map(|p| {
@@ -380,44 +351,22 @@ fn tool_job_submit(ctx: &AppContext, args: Value) -> Result<Value> {
         return Ok(json!({
             "dry_run": true,
             "planned_jobs": planned,
-            "hook_alias": input.hook_alias,
-            "watch_mode": input.hook_alias.as_ref().map(|_| watch_mode.as_str()),
+            "hook_alias": hook_alias,
+            "watch_mode": hook_alias.as_ref().map(|_| watch_mode.as_str()),
         }));
     }
 
-    let mut submitted = Vec::with_capacity(prepared_list.len());
-    let mut task_ids = Vec::with_capacity(prepared_list.len());
-    for (idx, (spec, prepared)) in specs.iter().zip(prepared_list.iter()).enumerate() {
-        let id = match ctx.pueue.add(prepared) {
-            Ok(id) => id,
-            Err(err) => {
-                if task_ids.is_empty() {
-                    return Err(err);
-                }
-                bail!(
-                    "batch submission failed at job index {idx}: {err} (already submitted task_ids: {task_ids:?})"
-                );
-            }
-        };
-        task_ids.push(id);
-        submitted.push(json!({
-            "task_id": id,
-            "group": prepared.group,
-            "label": spec.label,
-            "cwd": prepared.cwd,
-        }));
-    }
-
-    let watch = if let Some(ref alias) = input.hook_alias {
+    let (task_ids, submitted) = submit_prepared_batch(ctx, &specs, &prepared_list)?;
+    let watch = if let Some(alias) = &hook_alias {
         let mut store = ctx.open_store()?;
-        let label = input.watch_label.or_else(|| {
+        let label = watch_label.or_else(|| {
             if specs.len() == 1 {
-                specs[0].label.clone()
+                specs.first().and_then(|s| s.label.clone())
             } else {
                 None
             }
         });
-        let lines = input.log_tail_lines.unwrap_or(DEFAULT_LOG_TAIL_LINES);
+        let lines = log_tail_lines.unwrap_or(DEFAULT_LOG_TAIL_LINES);
         let res = add_watch_and_evaluate(
             &mut store,
             &ctx.pueue,
@@ -445,6 +394,94 @@ fn tool_job_submit(ctx: &AppContext, args: Value) -> Result<Value> {
         "jobs": submitted,
         "watch": watch,
     }))
+}
+
+fn resolve_submit_specs(input: JobSubmitInput) -> Result<Vec<JobSpecInput>> {
+    match (input.jobs, input.command) {
+        (Some(jobs), None) => {
+            if jobs.is_empty() {
+                bail!("jobs array must contain at least one job");
+            }
+            Ok(jobs)
+        }
+        (None, Some(cmd)) => Ok(vec![JobSpecInput {
+            command: cmd,
+            group: input.group,
+            profile: input.profile,
+            label: input.label,
+            after: input.after,
+            cwd: input.cwd,
+            priority: input.priority,
+            delay: input.delay,
+            stashed: input.stashed,
+            allow_gpu: input.allow_gpu,
+            no_gpu_lock: input.no_gpu_lock,
+            env: input.env,
+        }]),
+        (Some(_), Some(_)) => bail!("provide either `jobs` or `command`, not both"),
+        (None, None) => bail!("missing required `command` or `jobs`"),
+    }
+}
+
+fn prepare_submit_batch(
+    ctx: &AppContext,
+    specs: &[JobSpecInput],
+    dry_run: bool,
+) -> Result<Vec<PreparedPueueAdd>> {
+    let mut prepared_list = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let req = SubmitRequest {
+            group: spec.group.clone(),
+            profile: spec.profile.clone(),
+            label: spec.label.clone(),
+            after: spec.after.clone(),
+            cwd: spec.cwd.as_ref().map(PathBuf::from),
+            priority: spec.priority,
+            delay: spec.delay.clone(),
+            stashed: spec.stashed,
+            allow_gpu: spec.allow_gpu,
+            no_gpu_lock: spec.no_gpu_lock,
+            env: spec
+                .env
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            command: spec.command.clone(),
+            dry_run,
+        };
+        prepared_list.push(prepare_pueue_add(&ctx.config, &req)?);
+    }
+    Ok(prepared_list)
+}
+
+fn submit_prepared_batch(
+    ctx: &AppContext,
+    specs: &[JobSpecInput],
+    prepared_list: &[PreparedPueueAdd],
+) -> Result<(Vec<u64>, Vec<Value>)> {
+    let mut submitted = Vec::with_capacity(prepared_list.len());
+    let mut task_ids = Vec::with_capacity(prepared_list.len());
+    for (idx, (spec, prepared)) in specs.iter().zip(prepared_list.iter()).enumerate() {
+        let id = match ctx.pueue.add(prepared) {
+            Ok(id) => id,
+            Err(err) => {
+                if task_ids.is_empty() {
+                    return Err(err);
+                }
+                bail!(
+                    "batch submission failed at job index {idx}: {err} (already submitted task_ids: {task_ids:?})"
+                );
+            }
+        };
+        task_ids.push(id);
+        submitted.push(json!({
+            "task_id": id,
+            "group": prepared.group,
+            "label": spec.label,
+            "cwd": prepared.cwd,
+        }));
+    }
+    Ok((task_ids, submitted))
 }
 
 #[derive(Debug, Deserialize)]
@@ -584,12 +621,12 @@ fn tool_job_status(ctx: &AppContext, args: Value) -> Result<Value> {
         .tasks
         .into_values()
         .filter(|t| {
-            if let Some(ref g) = input.group
+            if let Some(g) = &input.group
                 && t.group.as_deref() != Some(g.as_str())
             {
                 return false;
             }
-            if let Some(ref ids) = input.task_ids
+            if let Some(ids) = &input.task_ids
                 && !ids.contains(&t.id)
             {
                 return false;
@@ -603,7 +640,7 @@ fn tool_job_status(ctx: &AppContext, args: Value) -> Result<Value> {
                 "group": t.group,
                 "label": t.label,
                 "status": t.lifecycle.status_label(),
-                "exit_code": done.and_then(|d| d.exit_code()),
+                "exit_code": done.and_then(DoneResult::exit_code),
                 "duration_secs": t.duration_secs,
                 "path": t.path,
                 "command": t.command,
@@ -614,19 +651,18 @@ fn tool_job_status(ctx: &AppContext, args: Value) -> Result<Value> {
         })
         .collect();
 
-    let mut out = json!({
-        "groups": groups,
-        "tasks": tasks,
-    });
+    let mut out = serde_json::Map::new();
+    out.insert("groups".to_string(), serde_json::to_value(groups)?);
+    out.insert("tasks".to_string(), Value::Array(tasks));
     if input.include_watchers {
         let store = ctx.open_store()?;
         let watchers = store.list_watchers(false)?;
-        out.as_object_mut().unwrap().insert(
+        out.insert(
             "active_watchers".to_string(),
             serde_json::to_value(watchers)?,
         );
     }
-    Ok(out)
+    Ok(Value::Object(out))
 }
 
 #[derive(Debug, Deserialize)]
@@ -715,142 +751,166 @@ fn tool_job_cancel(ctx: &AppContext, args: Value) -> Result<Value> {
 
 fn tool_definitions() -> Value {
     json!([
-        {
-            "name": "job_submit",
-            "description": "Enqueue one or more commands into pueue with group/lock/GPU guards, optionally binding a completion watcher to a registered webhook hook alias.",
-            "inputSchema": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "command": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Single command argv array (mutually exclusive with `jobs`)."
-                    },
-                    "jobs": {
-                        "type": "array",
-                        "description": "Batch of job specs to submit together (mutually exclusive with `command`).",
-                        "items": {
-                            "type": "object",
-                            "additionalProperties": false,
-                            "properties": {
-                                "command": { "type": "array", "items": { "type": "string" } },
-                                "group": { "type": "string" },
-                                "profile": { "type": "string" },
-                                "label": { "type": "string" },
-                                "after": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
-                                "cwd": { "type": "string" },
-                                "priority": { "type": "integer" },
-                                "delay": { "type": "string" },
-                                "stashed": { "type": "boolean" },
-                                "allow_gpu": { "type": "boolean" },
-                                "no_gpu_lock": { "type": "boolean" },
-                                "env": { "type": "object", "additionalProperties": { "type": "string" } }
-                            },
-                            "required": ["command"]
-                        }
-                    },
-                    "group": { "type": "string", "description": "Queue group for single command (e.g. gpu, cpu-heavy, cpu-light, default)." },
-                    "profile": { "type": "string" },
-                    "label": { "type": "string" },
-                    "after": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
-                    "cwd": { "type": "string" },
-                    "priority": { "type": "integer" },
-                    "delay": { "type": "string" },
-                    "stashed": { "type": "boolean" },
-                    "allow_gpu": { "type": "boolean" },
-                    "no_gpu_lock": { "type": "boolean" },
-                    "env": { "type": "object", "additionalProperties": { "type": "string" } },
-                    "hook_alias": { "type": "string", "description": "If set, registers one watcher covering all submitted task IDs." },
-                    "watch_mode": { "type": "string", "enum": ["all-or-fail", "all", "each"] },
-                    "watch_label": { "type": "string" },
-                    "log_tail_lines": { "type": "integer", "minimum": 0, "maximum": 30 },
-                    "dry_run": { "type": "boolean" }
-                }
-            }
-        },
-        {
-            "name": "job_bind_hook",
-            "description": "Register or update a T3 Code webhook URL (returned on creation by schedule_task(type:'webhook', bindToCurrentThread:true) with T3 Connect enabled) under a thread-specific alias (e.g. 'thread-<short-id>') in local 0600 SQLite state. Refuses overwriting a different URL while active watchers use the alias unless overwrite=true.",
-            "inputSchema": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "alias": { "type": "string", "description": "Thread-specific reusable alias name (e.g. 'thread-74c4c7')." },
-                    "webhook_url": { "type": "string", "description": "Webhook URL (must be https:// or loopback http://127.0.0.1|localhost|[::1])." },
-                    "secret": { "type": "string", "description": "Optional non-empty HMAC-SHA256 signing secret." },
-                    "header": { "type": "string", "description": "Signature header name (default: X-T3-Job-Signature)." },
-                    "prefix": { "type": "string", "description": "Signature prefix (default: sha256=)." },
-                    "encoding": { "type": "string", "enum": ["hex", "base64"] },
-                    "ttl_days": { "type": "integer", "minimum": 0, "description": "Expiration TTL in days (default: 30; 0 for no expiry)." },
-                    "overwrite": { "type": "boolean", "description": "Allow replacing a different URL even while active watchers use this alias." }
-                },
-                "required": ["alias", "webhook_url"]
-            }
-        },
-        {
-            "name": "job_watch",
-            "description": "Manage completion join watchers: add a watch on existing task IDs, list watchers (with delivery_status), cancel a watch, or retry failed/stale deliveries.",
-            "inputSchema": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "action": { "type": "string", "enum": ["add", "list", "cancel", "retry"] },
-                    "task_ids": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
-                    "hook_alias": { "type": "string" },
-                    "mode": { "type": "string", "enum": ["all-or-fail", "all", "each"] },
-                    "label": { "type": "string" },
-                    "log_tail_lines": { "type": "integer", "minimum": 0, "maximum": 30 },
-                    "watch_id": { "type": "string" },
-                    "include_inactive": { "type": "boolean" }
-                },
-                "required": ["action"]
-            }
-        },
-        {
-            "name": "job_status",
-            "description": "Query pueue queue groups and tasks, optionally filtered by group or task IDs.",
-            "inputSchema": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "group": { "type": "string" },
-                    "task_ids": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
-                    "include_watchers": { "type": "boolean" }
-                }
-            }
-        },
-        {
-            "name": "job_log",
-            "description": "Fetch the trailing log output of an existing pueue task with line (1..=500) and byte (64..=65536) caps.",
-            "inputSchema": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "task_id": { "type": "integer", "minimum": 0 },
-                    "lines": { "type": "integer", "minimum": 1, "maximum": 500 },
-                    "max_bytes": { "type": "integer", "minimum": 64, "maximum": 65536 }
-                },
-                "required": ["task_id"]
-            }
-        },
-        {
-            "name": "job_cancel",
-            "description": "Kill pueue task(s) and/or cancel a watcher or remove a registered hook alias.",
-            "inputSchema": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "task_ids": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
-                    "watch_id": { "type": "string" },
-                    "hook_alias": { "type": "string" }
-                }
-            }
-        }
+        tool_def_submit(),
+        tool_def_bind_hook(),
+        tool_def_watch(),
+        tool_def_status(),
+        tool_def_log(),
+        tool_def_cancel(),
     ])
 }
 
-fn jsonrpc_ok(id: Value, result: Value) -> Value {
+fn tool_def_submit() -> Value {
+    json!({
+        "name": "job_submit",
+        "description": "Enqueue one or more commands into pueue with group/lock/GPU guards, optionally binding a completion watcher to a registered webhook hook alias.",
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "command": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Single command argv array (mutually exclusive with `jobs`)."
+                },
+                "jobs": {
+                    "type": "array",
+                    "description": "Batch of job specs to submit together (mutually exclusive with `command`).",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "command": { "type": "array", "items": { "type": "string" } },
+                            "group": { "type": "string" },
+                            "profile": { "type": "string" },
+                            "label": { "type": "string" },
+                            "after": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
+                            "cwd": { "type": "string" },
+                            "priority": { "type": "integer" },
+                            "delay": { "type": "string" },
+                            "stashed": { "type": "boolean" },
+                            "allow_gpu": { "type": "boolean" },
+                            "no_gpu_lock": { "type": "boolean" },
+                            "env": { "type": "object", "additionalProperties": { "type": "string" } }
+                        },
+                        "required": ["command"]
+                    }
+                },
+                "group": { "type": "string", "description": "Queue group for single command (e.g. gpu, cpu-heavy, cpu-light, default)." },
+                "profile": { "type": "string" },
+                "label": { "type": "string" },
+                "after": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
+                "cwd": { "type": "string" },
+                "priority": { "type": "integer" },
+                "delay": { "type": "string" },
+                "stashed": { "type": "boolean" },
+                "allow_gpu": { "type": "boolean" },
+                "no_gpu_lock": { "type": "boolean" },
+                "env": { "type": "object", "additionalProperties": { "type": "string" } },
+                "hook_alias": { "type": "string", "description": "If set, registers one watcher covering all submitted task IDs." },
+                "watch_mode": { "type": "string", "enum": ["all-or-fail", "all", "each"] },
+                "watch_label": { "type": "string" },
+                "log_tail_lines": { "type": "integer", "minimum": 0, "maximum": 30 },
+                "dry_run": { "type": "boolean" }
+            }
+        }
+    })
+}
+
+fn tool_def_bind_hook() -> Value {
+    json!({
+        "name": "job_bind_hook",
+        "description": "Register or update a T3 Code webhook URL (returned on creation by schedule_task(type:'webhook', bindToCurrentThread:true) with T3 Connect enabled) under a thread-specific alias (e.g. 'thread-<short-id>') in local 0600 SQLite state. Refuses overwriting a different URL while active watchers use the alias unless overwrite=true.",
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "alias": { "type": "string", "description": "Thread-specific reusable alias name (e.g. 'thread-74c4c7')." },
+                "webhook_url": { "type": "string", "description": "Webhook URL (must be https:// or loopback http://127.0.0.1|localhost|[::1])." },
+                "secret": { "type": "string", "description": "Optional non-empty HMAC-SHA256 signing secret." },
+                "header": { "type": "string", "description": "Signature header name (default: X-T3-Job-Signature)." },
+                "prefix": { "type": "string", "description": "Signature prefix (default: sha256=)." },
+                "encoding": { "type": "string", "enum": ["hex", "base64"] },
+                "ttl_days": { "type": "integer", "minimum": 0, "description": "Expiration TTL in days (default: 30; 0 for no expiry)." },
+                "overwrite": { "type": "boolean", "description": "Allow replacing a different URL even while active watchers use this alias." }
+            },
+            "required": ["alias", "webhook_url"]
+        }
+    })
+}
+
+fn tool_def_watch() -> Value {
+    json!({
+        "name": "job_watch",
+        "description": "Manage completion join watchers: add a watch on existing task IDs, list watchers (with delivery_status), cancel a watch, or retry failed/stale deliveries.",
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "action": { "type": "string", "enum": ["add", "list", "cancel", "retry"] },
+                "task_ids": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
+                "hook_alias": { "type": "string" },
+                "mode": { "type": "string", "enum": ["all-or-fail", "all", "each"] },
+                "label": { "type": "string" },
+                "log_tail_lines": { "type": "integer", "minimum": 0, "maximum": 30 },
+                "watch_id": { "type": "string" },
+                "include_inactive": { "type": "boolean" }
+            },
+            "required": ["action"]
+        }
+    })
+}
+
+fn tool_def_status() -> Value {
+    json!({
+        "name": "job_status",
+        "description": "Query pueue queue groups and tasks, optionally filtered by group or task IDs.",
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "group": { "type": "string" },
+                "task_ids": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
+                "include_watchers": { "type": "boolean" }
+            }
+        }
+    })
+}
+
+fn tool_def_log() -> Value {
+    json!({
+        "name": "job_log",
+        "description": "Fetch the trailing log output of an existing pueue task with line (1..=500) and byte (64..=65536) caps.",
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "task_id": { "type": "integer", "minimum": 0 },
+                "lines": { "type": "integer", "minimum": 1, "maximum": 500 },
+                "max_bytes": { "type": "integer", "minimum": 64, "maximum": 65536 }
+            },
+            "required": ["task_id"]
+        }
+    })
+}
+
+fn tool_def_cancel() -> Value {
+    json!({
+        "name": "job_cancel",
+        "description": "Kill pueue task(s) and/or cancel a watcher or remove a registered hook alias.",
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "task_ids": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
+                "watch_id": { "type": "string" },
+                "hook_alias": { "type": "string" }
+            }
+        }
+    })
+}
+
+fn jsonrpc_ok(id: &Value, result: &Value) -> Value {
     json!({
         "jsonrpc": "2.0",
         "id": id,
@@ -858,7 +918,7 @@ fn jsonrpc_ok(id: Value, result: Value) -> Value {
     })
 }
 
-fn jsonrpc_error(id: Value, code: i64, message: &str) -> Value {
+fn jsonrpc_error(id: &Value, code: i64, message: &str) -> Value {
     json!({
         "jsonrpc": "2.0",
         "id": id,

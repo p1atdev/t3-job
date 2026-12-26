@@ -32,15 +32,18 @@ const RESERVED_HEADERS: &[&str] = &[
 pub struct SecretString(String);
 
 impl SecretString {
-    pub fn new(value: String) -> Self {
+    #[must_use]
+    pub const fn new(value: String) -> Self {
         Self(value)
     }
 
+    #[must_use]
     pub fn expose(&self) -> &str {
         &self.0
     }
 
-    pub fn is_empty(&self) -> bool {
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 }
@@ -60,13 +63,19 @@ pub enum SignatureEncoding {
 }
 
 impl SignatureEncoding {
-    pub fn as_str(&self) -> &'static str {
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
         match self {
             Self::Hex => "hex",
             Self::Base64 => "base64",
         }
     }
 
+    /// Parses a signature encoding name (`hex` or `base64`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `raw` is not a supported signature encoding.
     pub fn parse(raw: &str) -> Result<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "hex" => Ok(Self::Hex),
@@ -77,12 +86,18 @@ impl SignatureEncoding {
 }
 
 /// Validates a hook alias (`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`).
+///
+/// # Errors
+///
+/// Returns an error if `alias` is empty, exceeds 64 characters, or contains disallowed characters.
 pub fn validate_alias(alias: &str) -> Result<()> {
-    if alias.is_empty() || alias.len() > 64 {
+    let mut chars = alias.chars();
+    let Some(first) = chars.next() else {
+        bail!("hook alias must be 1..=64 characters");
+    };
+    if alias.len() > 64 {
         bail!("hook alias must be 1..=64 characters");
     }
-    let mut chars = alias.chars();
-    let first = chars.next().unwrap();
     if !first.is_ascii_alphanumeric() {
         bail!("hook alias must start with an ASCII letter or digit");
     }
@@ -93,6 +108,10 @@ pub fn validate_alias(alias: &str) -> Result<()> {
 }
 
 /// Validates an HTTP signature header name (RFC 7230 token characters) and rejects reserved headers.
+///
+/// # Errors
+///
+/// Returns an error if `header` is empty, too long, contains invalid characters, or is reserved.
 pub fn validate_header_name(header: &str) -> Result<()> {
     if header.is_empty() || header.len() > 128 {
         bail!("signature header name must be 1..=128 characters");
@@ -127,6 +146,10 @@ pub fn validate_header_name(header: &str) -> Result<()> {
 }
 
 /// Validates signature prefix: rejects control chars, excessive length, and leading/trailing whitespace.
+///
+/// # Errors
+///
+/// Returns an error if `prefix` exceeds 64 bytes, contains control characters, or has surrounding whitespace.
 pub fn validate_signature_prefix(prefix: &str) -> Result<()> {
     if prefix.len() > 64 || prefix.bytes().any(|b| b < 0x20 || b == 0x7f) {
         bail!("invalid signature prefix");
@@ -138,6 +161,7 @@ pub fn validate_signature_prefix(prefix: &str) -> Result<()> {
 }
 
 /// Returns true iff `url` targets a strictly allowed loopback host (`127.0.0.1`, `localhost`, `[::1]`).
+#[must_use]
 pub fn is_loopback_url(url: &Url) -> bool {
     match url.host() {
         Some(Host::Ipv4(ip)) => ip == Ipv4Addr::LOCALHOST,
@@ -151,6 +175,11 @@ pub fn is_loopback_url(url: &Url) -> bool {
 /// - Allows ONLY `https://...` or loopback `http://127.0.0.1:...`, `http://localhost:...`, `http://[::1]:...`
 /// - Rejects control characters, non-loopback plain HTTP, unsupported schemes, and embedded userinfo.
 /// - Never includes the raw URL in error messages to prevent token leakage.
+///
+/// # Errors
+///
+/// Returns an error if the URL is empty, malformed, contains credentials or control characters,
+/// or uses a disallowed scheme or non-loopback plaintext HTTP host.
 pub fn validate_webhook_url(raw: &str) -> Result<Url> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -187,6 +216,7 @@ pub fn validate_webhook_url(raw: &str) -> Result<Url> {
 }
 
 /// Masks path, query, fragment, and userinfo of a webhook URL so tokens are never exposed.
+#[must_use]
 pub fn redact_url(raw: &str) -> String {
     let Ok(parsed) = Url::parse(raw.trim()) else {
         return "<redacted-url>".to_string();
@@ -197,13 +227,17 @@ pub fn redact_url(raw: &str) -> String {
         Some(other) => other.to_string(),
         None => "<no-host>".to_string(),
     };
-    match parsed.port() {
-        Some(port) => format!("{scheme}://{host}:{port}/<redacted>"),
-        None => format!("{scheme}://{host}/<redacted>"),
-    }
+    parsed.port().map_or_else(
+        || format!("{scheme}://{host}/<redacted>"),
+        |port| format!("{scheme}://{host}:{port}/<redacted>"),
+    )
 }
 
 /// Computes HMAC-SHA256 signature value formatted with prefix and encoding.
+///
+/// # Errors
+///
+/// Returns an error if the HMAC key initialization fails.
 pub fn sign_payload(
     secret: &str,
     body: &[u8],
@@ -222,6 +256,10 @@ pub fn sign_payload(
 }
 
 /// Generates a cryptographically random hex ID with the given prefix.
+///
+/// # Errors
+///
+/// Returns an error if the OS random generator fails.
 pub fn random_id(prefix: &str) -> Result<String> {
     let mut buf = [0u8; 8];
     getrandom::fill(&mut buf)
@@ -235,18 +273,18 @@ mod tests {
 
     #[test]
     fn webhook_url_validation_rules() {
-        assert!(validate_webhook_url("https://hooks.example.com/wh/secret123").is_ok());
-        assert!(validate_webhook_url("http://127.0.0.1:8787/hook/tok").is_ok());
-        assert!(validate_webhook_url("http://localhost:3000/hook?token=abc").is_ok());
-        assert!(validate_webhook_url("http://[::1]:8080/hook").is_ok());
+        let _u = validate_webhook_url("https://hooks.example.com/wh/secret123").unwrap();
+        let _u = validate_webhook_url("http://127.0.0.1:8787/hook/tok").unwrap();
+        let _u = validate_webhook_url("http://localhost:3000/hook?token=abc").unwrap();
+        let _u = validate_webhook_url("http://[::1]:8080/hook").unwrap();
 
         // Rejected non-loopback HTTP & schemes
-        assert!(validate_webhook_url("http://example.com/hook").is_err());
-        assert!(validate_webhook_url("http://192.168.1.10:8080/hook").is_err());
-        assert!(validate_webhook_url("http://0.0.0.0:8080/hook").is_err());
-        assert!(validate_webhook_url("http://127.0.0.2:8080/hook").is_err());
-        assert!(validate_webhook_url("file:///etc/passwd").is_err());
-        assert!(validate_webhook_url("https://user:pass@example.com/hook").is_err());
+        let _e = validate_webhook_url("http://example.com/hook").unwrap_err();
+        let _e = validate_webhook_url("http://192.168.1.10:8080/hook").unwrap_err();
+        let _e = validate_webhook_url("http://0.0.0.0:8080/hook").unwrap_err();
+        let _e = validate_webhook_url("http://127.0.0.2:8080/hook").unwrap_err();
+        let _e = validate_webhook_url("file:///etc/passwd").unwrap_err();
+        let _e = validate_webhook_url("https://user:pass@example.com/hook").unwrap_err();
 
         // Error message must NOT leak secret token
         let err = validate_webhook_url("http://evil.example/super_secret_token_999")
@@ -257,16 +295,16 @@ mod tests {
 
     #[test]
     fn header_and_prefix_validation() {
-        assert!(validate_header_name("X-T3-Job-Signature").is_ok());
-        assert!(validate_header_name("Content-Type").is_err());
-        assert!(validate_header_name("host").is_err());
-        assert!(validate_header_name("Transfer-Encoding").is_err());
-        assert!(validate_header_name("X-T3-Job-Dispatch-Id").is_err());
+        validate_header_name("X-T3-Job-Signature").unwrap();
+        let _e = validate_header_name("Content-Type").unwrap_err();
+        let _e = validate_header_name("host").unwrap_err();
+        let _e = validate_header_name("Transfer-Encoding").unwrap_err();
+        let _e = validate_header_name("X-T3-Job-Dispatch-Id").unwrap_err();
 
-        assert!(validate_signature_prefix("sha256=").is_ok());
-        assert!(validate_signature_prefix("").is_ok());
-        assert!(validate_signature_prefix(" sha256=").is_err());
-        assert!(validate_signature_prefix("sha256= ").is_err());
+        validate_signature_prefix("sha256=").unwrap();
+        validate_signature_prefix("").unwrap();
+        let _e = validate_signature_prefix(" sha256=").unwrap_err();
+        let _e = validate_signature_prefix("sha256= ").unwrap_err();
     }
 
     #[test]

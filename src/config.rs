@@ -16,7 +16,7 @@ pub struct GroupConfig {
     pub hide_cuda: bool,
 }
 
-fn default_true() -> bool {
+const fn default_true() -> bool {
     true
 }
 
@@ -50,6 +50,7 @@ fn default_group_name() -> String {
     "cpu-light".to_string()
 }
 
+#[must_use]
 pub fn default_groups() -> BTreeMap<String, GroupConfig> {
     let mut map = BTreeMap::new();
     map.insert(
@@ -110,28 +111,35 @@ pub struct RuntimePaths {
 }
 
 impl RuntimePaths {
+    #[must_use]
     pub fn resolve(config_override: Option<&Path>, state_dir_override: Option<&Path>) -> Self {
-        let config_path = if let Some(p) = config_override {
-            p.to_path_buf()
-        } else if let Ok(p) = std::env::var("T3_JOB_CONFIG")
-            && !p.trim().is_empty()
-        {
-            PathBuf::from(p)
-        } else {
-            default_xdg_dir("XDG_CONFIG_HOME", ".config")
-                .join("t3-job")
-                .join("config.toml")
-        };
+        let config_path = config_override.map_or_else(
+            || {
+                if let Ok(p) = std::env::var("T3_JOB_CONFIG")
+                    && !p.trim().is_empty()
+                {
+                    PathBuf::from(p)
+                } else {
+                    default_xdg_dir("XDG_CONFIG_HOME", ".config")
+                        .join("t3-job")
+                        .join("config.toml")
+                }
+            },
+            Path::to_path_buf,
+        );
 
-        let state_dir = if let Some(p) = state_dir_override {
-            p.to_path_buf()
-        } else if let Ok(p) = std::env::var("T3_JOB_STATE_DIR")
-            && !p.trim().is_empty()
-        {
-            PathBuf::from(p)
-        } else {
-            default_xdg_dir("XDG_STATE_HOME", ".local/state").join("t3-job")
-        };
+        let state_dir = state_dir_override.map_or_else(
+            || {
+                if let Ok(p) = std::env::var("T3_JOB_STATE_DIR")
+                    && !p.trim().is_empty()
+                {
+                    PathBuf::from(p)
+                } else {
+                    default_xdg_dir("XDG_STATE_HOME", ".local/state").join("t3-job")
+                }
+            },
+            Path::to_path_buf,
+        );
 
         let db_path = state_dir.join("state.sqlite3");
         let (history_path, history_path_overridden) = if let Ok(p) =
@@ -158,6 +166,12 @@ impl RuntimePaths {
 }
 
 impl Config {
+    /// Loads and validates configuration from `path`, falling back to defaults if absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `path` is a symlink, cannot be read, contains invalid TOML,
+    /// or fails validation.
     pub fn load(path: &Path) -> Result<Self> {
         match std::fs::symlink_metadata(path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
@@ -172,12 +186,17 @@ impl Config {
             }
         }
         let raw = read_config_file_utf8(path)?;
-        let cfg: Config = toml::from_str(&raw)
+        let cfg: Self = toml::from_str(&raw)
             .with_context(|| format!("failed to parse TOML config {}", path.display()))?;
         cfg.validate()?;
         Ok(cfg)
     }
 
+    /// Validates group names, parallelism, environment variables, and profiles.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any configured group, environment entry, or profile is invalid.
     pub fn validate(&self) -> Result<()> {
         if self.groups.is_empty() {
             bail!("config must define at least one group");
@@ -212,6 +231,7 @@ impl Config {
         Ok(())
     }
 
+    #[must_use]
     pub fn effective_pueue_bin(&self) -> String {
         if let Ok(bin) = std::env::var("PUEUE_BIN")
             && !bin.trim().is_empty()
@@ -226,6 +246,7 @@ impl Config {
         "pueue".to_string()
     }
 
+    #[must_use]
     pub fn effective_gpu_lock_path(&self) -> PathBuf {
         if let Ok(lock) = std::env::var("T3_JOB_GPU_LOCK")
             && !lock.trim().is_empty()
@@ -247,9 +268,14 @@ impl Config {
         PathBuf::from(runtime_dir).join("t3-job-gpu.lock")
     }
 
+    /// Looks up a configured queue group by name.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `name` is not defined in `[groups]`.
     pub fn group(&self, name: &str) -> Result<&GroupConfig> {
         self.groups.get(name).ok_or_else(|| {
-            let allowed: Vec<&str> = self.groups.keys().map(|s| s.as_str()).collect();
+            let allowed: Vec<&str> = self.groups.keys().map(String::as_str).collect();
             anyhow::anyhow!(
                 "unsupported group '{name}' (allowed: {})",
                 allowed.join(", ")
@@ -259,6 +285,10 @@ impl Config {
 }
 
 /// Group name must start with an ASCII letter or digit and contain only `[A-Za-z0-9_-]`.
+///
+/// # Errors
+///
+/// Returns an error if `name` is empty, longer than 64 bytes, or contains invalid characters.
 pub fn validate_group_name(name: &str) -> Result<()> {
     let mut chars = name.chars();
     let Some(first) = chars.next() else {
@@ -273,6 +303,11 @@ pub fn validate_group_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Validates a POSIX environment variable identifier.
+///
+/// # Errors
+///
+/// Returns an error if `key` is empty or contains non-identifier characters.
 pub fn validate_env_key(key: &str) -> Result<()> {
     let mut chars = key.chars();
     let Some(first) = chars.next() else {
@@ -287,6 +322,10 @@ pub fn validate_env_key(key: &str) -> Result<()> {
 }
 
 /// Rejects any Unicode/ASCII control character (C0 including NUL/LF/CR/TAB/ESC, DEL, and C1).
+///
+/// # Errors
+///
+/// Returns an error if `val` contains any control character.
 pub fn reject_control_chars(field: &str, val: &str) -> Result<()> {
     if val.chars().any(char::is_control) {
         bail!("{field} must not contain control characters");
@@ -294,6 +333,11 @@ pub fn reject_control_chars(field: &str, val: &str) -> Result<()> {
     Ok(())
 }
 
+/// Parses and validates a `KEY=VALUE` environment variable assignment.
+///
+/// # Errors
+///
+/// Returns an error if `raw` lacks `=`, has an invalid key, or contains control characters.
 pub fn parse_env_assignment(raw: &str) -> Result<(String, String)> {
     let Some((k, v)) = raw.split_once('=') else {
         bail!("invalid --env '{raw}' (expected KEY=VALUE)");

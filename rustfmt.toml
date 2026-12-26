@@ -1,0 +1,14 @@
+edition = "2024"
+max_width = 100
+tab_spaces = 4
+hard_tabs = false
+newline_style = "Unix"
+use_small_heuristics = "Default"
+use_field_init_shorthand = true
+use_try_shorthand = true
+merge_derives = true
+reorder_imports = true
+reorder_modules = true
+remove_nested_parens = true
+match_arm_leading_pipes = "Never"
+force_explicit_abi = true

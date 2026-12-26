@@ -15,6 +15,7 @@ use crate::config::{Config, reject_control_chars, validate_env_key};
 pub const DEFAULT_PUEUE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// POSIX single-quote escaping: wraps in `'...'`, turning `'` into `'\''`.
+#[must_use]
 pub fn sh_quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('\'');
@@ -31,6 +32,10 @@ pub fn sh_quote(s: &str) -> String {
 
 /// Strictly parses a comma-separated list of unsigned integer task IDs.
 /// Rejects empty strings, newlines, trailing/leading/duplicate commas, and non-digits.
+///
+/// # Errors
+///
+/// Returns an error if `raw` is empty, contains control whitespace, or has any non-numeric segment.
 pub fn parse_task_id_list(raw: &str) -> Result<Vec<u64>> {
     if raw.is_empty() || raw.contains('\n') || raw.contains('\r') {
         bail!("invalid task id list: {raw:?}");
@@ -49,6 +54,10 @@ pub fn parse_task_id_list(raw: &str) -> Result<Vec<u64>> {
 }
 
 /// Strictly parses a signed integer priority (rejects whitespace/newlines/non-digits).
+///
+/// # Errors
+///
+/// Returns an error if `raw` is not a strict base-10 signed integer.
 pub fn parse_priority(raw: &str) -> Result<i64> {
     if raw.is_empty() || raw.contains('\n') || raw.contains('\r') {
         bail!("invalid --priority integer: {raw:?}");
@@ -62,6 +71,10 @@ pub fn parse_priority(raw: &str) -> Result<i64> {
 }
 
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "flat job submission flags mirroring CLI/MCP options"
+)]
 pub struct SubmitRequest {
     pub group: Option<String>,
     pub profile: Option<String>,
@@ -87,6 +100,7 @@ pub struct PreparedPueueAdd {
 }
 
 impl PreparedPueueAdd {
+    #[must_use]
     pub fn format_dry_run(&self, pueue_bin: &str) -> String {
         let mut line = pueue_bin.to_string();
         for arg in &self.pueue_args {
@@ -97,10 +111,16 @@ impl PreparedPueueAdd {
     }
 }
 
+/// Validates a submit request and constructs the wrapped `pueue add` invocation.
+///
+/// # Errors
+///
+/// Returns an error if the command, label, delay, profile, group, working directory,
+/// environment overrides, or GPU lock path are invalid.
 pub fn prepare_pueue_add(config: &Config, req: &SubmitRequest) -> Result<PreparedPueueAdd> {
-    if req.command.is_empty() {
+    let Some(exe) = req.command.first() else {
         bail!("missing command to run (use: t3-job submit [options] -- <cmd...>)");
-    }
+    };
 
     for tok in &req.command {
         if tok.contains('\0') {
@@ -110,7 +130,6 @@ pub fn prepare_pueue_add(config: &Config, req: &SubmitRequest) -> Result<Prepare
 
     // [P1-2] Reject empty or leading-hyphen executable names (e.g. `-c`, `-a`, `-l`)
     // to prevent `bash` `/bin/sh` `exec -c` environment clearing or `flock -c` injection.
-    let exe = &req.command[0];
     if exe.is_empty() || exe.starts_with('-') {
         bail!(
             "command executable cannot be empty or start with '-' (pass './{exe}' if running an executable starting with '-')"
@@ -127,15 +146,14 @@ pub fn prepare_pueue_add(config: &Config, req: &SubmitRequest) -> Result<Prepare
         reject_control_chars("--delay", delay)?;
     }
 
-    let profile = if let Some(pname) = &req.profile {
-        Some(
+    let profile = match &req.profile {
+        Some(pname) => Some(
             config
                 .profiles
                 .get(pname)
                 .ok_or_else(|| anyhow::anyhow!("unknown profile '{pname}'"))?,
-        )
-    } else {
-        None
+        ),
+        None => None,
     };
 
     let group_name = req
@@ -145,6 +163,23 @@ pub fn prepare_pueue_add(config: &Config, req: &SubmitRequest) -> Result<Prepare
         .unwrap_or_else(|| config.default_group.clone());
     let group_cfg = config.group(&group_name)?;
 
+    let (cwd, cwd_str) = resolve_submit_cwd(req, profile)?;
+    let env_map = build_submit_env(config, req, profile, &group_name, group_cfg)?;
+    let wrapped_command = build_wrapped_command(config, req, group_cfg, &env_map)?;
+    let pueue_args = build_pueue_add_args(req, &group_name, cwd_str, &wrapped_command);
+
+    Ok(PreparedPueueAdd {
+        group: group_name,
+        cwd,
+        pueue_args,
+        wrapped_command,
+    })
+}
+
+fn resolve_submit_cwd(
+    req: &SubmitRequest,
+    profile: Option<&crate::config::ProfileConfig>,
+) -> Result<(PathBuf, String)> {
     let raw_cwd = if let Some(dir) = &req.cwd {
         dir.clone()
     } else if let Some(dir) = profile.and_then(|p| p.cwd.clone()) {
@@ -163,14 +198,22 @@ pub fn prepare_pueue_add(config: &Config, req: &SubmitRequest) -> Result<Prepare
     if cwd_str.contains('\0') {
         bail!("working directory path must not contain NUL bytes");
     }
-
     if !req.dry_run && !cwd.is_dir() {
         bail!("working directory does not exist: {}", cwd.display());
     }
+    Ok((cwd, cwd_str))
+}
 
+fn build_submit_env(
+    config: &Config,
+    req: &SubmitRequest,
+    profile: Option<&crate::config::ProfileConfig>,
+    group_name: &str,
+    group_cfg: &crate::config::GroupConfig,
+) -> Result<BTreeMap<String, String>> {
     // [P1-7] Merge env: config.default_env always exports caller's value if set else config default,
     // followed by profile.env, then explicit --env flags.
-    let mut env_map: BTreeMap<String, String> = BTreeMap::new();
+    let mut env_map = BTreeMap::new();
     for (k, v) in &config.default_env {
         validate_env_key(k)?;
         let effective = std::env::var(k).unwrap_or_else(|_| v.clone());
@@ -194,15 +237,22 @@ pub fn prepare_pueue_add(config: &Config, req: &SubmitRequest) -> Result<Prepare
         }
         env_map.insert(k.clone(), v.clone());
     }
-
     if group_cfg.hide_cuda && !req.allow_gpu {
         env_map.insert("CUDA_VISIBLE_DEVICES".to_string(), String::new());
     }
+    Ok(env_map)
+}
 
+fn build_wrapped_command(
+    config: &Config,
+    req: &SubmitRequest,
+    group_cfg: &crate::config::GroupConfig,
+    env_map: &BTreeMap<String, String>,
+) -> Result<String> {
     let mut export_prefix = String::new();
     if !env_map.is_empty() {
         export_prefix.push_str("export");
-        for (k, v) in &env_map {
+        for (k, v) in env_map {
             export_prefix.push(' ');
             export_prefix.push_str(k);
             export_prefix.push('=');
@@ -219,7 +269,7 @@ pub fn prepare_pueue_add(config: &Config, req: &SubmitRequest) -> Result<Prepare
         .join(" ");
 
     // POSIX-portable guard (works identically on dash & bash) preventing `exec -c` / `exec -l` / `exec -a`.
-    let wrapped_command = if group_cfg.gpu_lock && !req.no_gpu_lock {
+    if group_cfg.gpu_lock && !req.no_gpu_lock {
         let gpu_lock = config.effective_gpu_lock_path();
         let gpu_lock_str = gpu_lock
             .to_str()
@@ -227,21 +277,28 @@ pub fn prepare_pueue_add(config: &Config, req: &SubmitRequest) -> Result<Prepare
         if gpu_lock_str.contains('\0') {
             bail!("gpu lock path must not contain NUL bytes");
         }
-        format!(
+        Ok(format!(
             "{export_prefix}exec flock -o -- {} /bin/sh -c 'case \"$1\" in \"\"|-*) printf \"%s\\n\" \"t3-job: refusing executable starting with -\" >&2; exit 127 ;; *) exec \"$@\" ;; esac' sh {quoted_args}",
             sh_quote(gpu_lock_str)
-        )
+        ))
     } else {
-        format!(
+        Ok(format!(
             "{export_prefix}set -- {quoted_args}; case \"$1\" in ''|-*) printf '%s\\n' 't3-job: refusing executable starting with -' >&2; exit 127 ;; *) exec \"$@\" ;; esac"
-        )
-    };
+        ))
+    }
+}
 
+fn build_pueue_add_args(
+    req: &SubmitRequest,
+    group_name: &str,
+    cwd_str: String,
+    wrapped_command: &str,
+) -> Vec<String> {
     let mut pueue_args = vec![
         "add".to_string(),
         "--print-task-id".to_string(),
         "-g".to_string(),
-        group_name.clone(),
+        group_name.to_string(),
         "-w".to_string(),
         cwd_str,
     ];
@@ -269,14 +326,8 @@ pub fn prepare_pueue_add(config: &Config, req: &SubmitRequest) -> Result<Prepare
         pueue_args.push("-s".to_string());
     }
     pueue_args.push("--".to_string());
-    pueue_args.push(wrapped_command.clone());
-
-    Ok(PreparedPueueAdd {
-        group: group_name,
-        cwd,
-        pueue_args,
-        wrapped_command,
-    })
+    pueue_args.push(wrapped_command.to_string());
+    pueue_args
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -301,15 +352,18 @@ pub enum DoneResult {
 }
 
 impl DoneResult {
-    pub fn is_success(&self) -> bool {
+    #[must_use]
+    pub const fn is_success(&self) -> bool {
         matches!(self, Self::Success)
     }
 
-    pub fn is_failure(&self) -> bool {
+    #[must_use]
+    pub const fn is_failure(&self) -> bool {
         !self.is_success()
     }
 
-    pub fn result_label(&self) -> &str {
+    #[must_use]
+    pub const fn result_label(&self) -> &str {
         match self {
             Self::Success => "Success",
             Self::Failed(_) => "Failed",
@@ -320,31 +374,44 @@ impl DoneResult {
         }
     }
 
-    pub fn exit_code(&self) -> Option<i32> {
+    #[must_use]
+    pub const fn exit_code(&self) -> Option<i32> {
         match self {
             Self::Success => Some(0),
             Self::Failed(code) => Some(*code),
-            _ => None,
+            Self::FailedToSpawn(_) | Self::Killed | Self::DependencyFailed | Self::Other(_) => None,
         }
     }
 
-    pub fn spawn_error(&self) -> Option<&str> {
+    #[must_use]
+    pub const fn spawn_error(&self) -> Option<&str> {
         match self {
             Self::FailedToSpawn(msg) => Some(msg.as_str()),
-            _ => None,
+            Self::Success
+            | Self::Failed(_)
+            | Self::Killed
+            | Self::DependencyFailed
+            | Self::Other(_) => None,
         }
     }
 }
 
 impl TaskLifecycle {
-    pub fn done_result(&self) -> Option<&DoneResult> {
+    #[must_use]
+    pub const fn done_result(&self) -> Option<&DoneResult> {
         match self {
             Self::Done(r) => Some(r),
-            _ => None,
+            Self::Queued
+            | Self::Stashed
+            | Self::Paused
+            | Self::Running
+            | Self::Locked
+            | Self::Unknown(_) => None,
         }
     }
 
-    pub fn status_label(&self) -> &str {
+    #[must_use]
+    pub const fn status_label(&self) -> &str {
         match self {
             Self::Queued => "Queued",
             Self::Stashed => "Stashed",
@@ -384,6 +451,11 @@ pub struct TaskLogResult {
     pub truncated: bool,
 }
 
+/// Parses the JSON emitted by `pueue status --json`.
+///
+/// # Errors
+///
+/// Returns an error if `raw` is not valid JSON or does not have an object root.
 pub fn parse_pueue_status_json(raw: &str) -> Result<PueueStatus> {
     let val: Value =
         serde_json::from_str(raw).context("failed to parse JSON from `pueue status --json`")?;
@@ -532,25 +604,22 @@ fn parse_done_result(val: Option<&Value>) -> DoneResult {
     }
     if let Some(map) = v.as_object() {
         if let Some(code) = map.get("Failed").and_then(Value::as_i64) {
-            return DoneResult::Failed(code as i32);
+            return DoneResult::Failed(i32::try_from(code).unwrap_or(1));
         }
         if let Some(err) = map.get("FailedToSpawn") {
-            let msg = err
-                .as_str()
-                .map(String::from)
-                .unwrap_or_else(|| err.to_string());
+            let msg = err.as_str().map_or_else(|| err.to_string(), String::from);
             return DoneResult::FailedToSpawn(msg);
         }
     }
     DoneResult::Other(v.to_string())
 }
 
+#[must_use]
 pub fn compute_duration_secs(start: Option<&str>, end: Option<&str>) -> Option<f64> {
     let s = DateTime::parse_from_rfc3339(start?).ok()?;
     let e = DateTime::parse_from_rfc3339(end?).ok()?;
     let diff = e.signed_duration_since(s);
-    let secs = (diff.num_milliseconds() as f64) / 1000.0;
-    Some(secs.max(0.0))
+    Some(diff.to_std().map_or(0.0, |d| d.as_secs_f64()))
 }
 
 #[derive(Debug, Clone)]
@@ -560,17 +629,24 @@ pub struct PueueClient {
 }
 
 impl PueueClient {
-    pub fn new(bin: String) -> Self {
+    #[must_use]
+    pub const fn new(bin: String) -> Self {
         Self {
             bin,
             timeout: DEFAULT_PUEUE_TIMEOUT,
         }
     }
 
+    #[must_use]
     pub fn bin(&self) -> &str {
         &self.bin
     }
 
+    /// Enqueues a prepared task and returns the assigned task ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if invoking `pueue add` fails or its output cannot be parsed as a task ID.
     pub fn add(&self, prepared: &PreparedPueueAdd) -> Result<u64> {
         let out = self.run_captured(&prepared.pueue_args, self.timeout)?;
         if !out.success {
@@ -587,6 +663,11 @@ impl PueueClient {
         Ok(id)
     }
 
+    /// Fetches structured queue status from `pueue status --json`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `pueue status --json` fails or returns invalid JSON.
     pub fn status_json(&self) -> Result<PueueStatus> {
         let args = vec!["status".to_string(), "--json".to_string()];
         let out = self.run_captured(&args, self.timeout)?;
@@ -600,6 +681,11 @@ impl PueueClient {
         parse_pueue_status_json(&out.stdout)
     }
 
+    /// Queries the sorted list of group names from `pueue group --json`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `pueue group --json` fails or returns an unexpected JSON shape.
     pub fn group_names(&self) -> Result<Vec<String>> {
         let args = vec!["group".to_string(), "--json".to_string()];
         let out = self.run_captured(&args, self.timeout)?;
@@ -621,6 +707,11 @@ impl PueueClient {
         Ok(names)
     }
 
+    /// Idempotently creates configured groups and updates their parallelism.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if querying groups or applying any group/parallel change fails.
     pub fn setup_groups(&self, config: &Config) -> Result<String> {
         let existing = self.group_names()?;
         for (name, grp) in &config.groups {
@@ -652,6 +743,11 @@ impl PueueClient {
         Ok(out.stdout)
     }
 
+    /// Sends `pueue kill` for the given task IDs.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `task_ids` is empty or `pueue kill` fails.
     pub fn kill_tasks(&self, task_ids: &[u64]) -> Result<String> {
         if task_ids.is_empty() {
             bail!("kill requires at least one task id");
@@ -669,6 +765,10 @@ impl PueueClient {
 
     /// [P1-3] Fetches the last `max_lines` lines of a task's output, bounded to `max_bytes`.
     /// When `pueue log --json` parses as JSON, NEVER falls back to raw stdout (prevents `task.envs` leaks).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `pueue log --json` fails or returns invalid JSON.
     pub fn task_log_tail(
         &self,
         task_id: u64,
@@ -712,6 +812,10 @@ impl PueueClient {
     }
 
     /// Runs pueue with inherited stdio (for interactive CLI passthrough commands).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if spawning the `pueue` executable fails.
     pub fn passthrough(&self, args: &[String]) -> Result<i32> {
         let status = Command::new(&self.bin)
             .args(args)
@@ -729,8 +833,14 @@ impl PueueClient {
             .spawn()
             .with_context(|| format!("failed to spawn {}", self.bin))?;
 
-        let mut stdout_pipe = child.stdout.take().expect("piped stdout");
-        let mut stderr_pipe = child.stderr.take().expect("piped stderr");
+        let mut stdout_pipe = child
+            .stdout
+            .take()
+            .context("pueue child process missing piped stdout")?;
+        let mut stderr_pipe = child
+            .stderr
+            .take()
+            .context("pueue child process missing piped stderr")?;
 
         let stdout_handle = thread::spawn(move || {
             let mut buf = Vec::new();
@@ -803,6 +913,7 @@ fn extract_task_log_from_json(val: &Value, task_id: u64) -> Result<Option<String
 /// Keeps at most `max_lines` trailing lines and at most `max_bytes` trailing bytes (UTF-8 safe).
 /// Handles `max_lines == 1` cleanly without newlines or panics.
 /// Returns `(result, was_truncated)`.
+#[must_use]
 pub fn tail_lines_and_bytes(raw: &str, max_lines: usize, max_bytes: usize) -> (String, bool) {
     if max_lines == 0 || max_bytes == 0 {
         return (String::new(), !raw.is_empty());
@@ -811,9 +922,9 @@ pub fn tail_lines_and_bytes(raw: &str, max_lines: usize, max_bytes: usize) -> (S
     let mut truncated = false;
     let slice = if lines.len() > max_lines {
         truncated = true;
-        &lines[lines.len() - max_lines..]
+        lines.get(lines.len() - max_lines..).unwrap_or(&[])
     } else {
-        &lines[..]
+        lines.as_slice()
     };
     let joined = slice.join("\n");
     if joined.len() <= max_bytes {
@@ -833,7 +944,7 @@ pub fn tail_lines_and_bytes(raw: &str, max_lines: usize, max_bytes: usize) -> (S
         while start < joined.len() && !joined.is_char_boundary(start) {
             start += 1;
         }
-        return (joined[start..].to_string(), true);
+        return (joined.get(start..).unwrap_or_default().to_string(), true);
     }
 
     let budget = max_bytes - marker.len();
@@ -841,12 +952,12 @@ pub fn tail_lines_and_bytes(raw: &str, max_lines: usize, max_bytes: usize) -> (S
     while start < joined.len() && !joined.is_char_boundary(start) {
         start += 1;
     }
-    let mut tail_slice = &joined[start..];
+    let mut tail_slice = joined.get(start..).unwrap_or_default();
     if max_lines > 1
         && tail_slice.lines().count() >= max_lines
         && let Some(nl) = tail_slice.find('\n')
     {
-        tail_slice = &tail_slice[nl + 1..];
+        tail_slice = tail_slice.get(nl + 1..).unwrap_or_default();
     }
     let mut out = String::with_capacity(marker.len() + tail_slice.len());
     out.push_str(marker);
@@ -865,7 +976,7 @@ mod tests {
         assert_eq!(parse_task_id_list("12").unwrap(), vec![12]);
         assert_eq!(parse_task_id_list("3,4,100").unwrap(), vec![3, 4, 100]);
         for bad in ["", "12,", ",12", "12,,13", "12;rm", "12\n13", "12\n", "-1"] {
-            assert!(parse_task_id_list(bad).is_err(), "expected err for {bad:?}");
+            let _err = parse_task_id_list(bad).expect_err(&format!("expected err for {bad:?}"));
         }
     }
 
@@ -874,7 +985,7 @@ mod tests {
         assert_eq!(parse_priority("5").unwrap(), 5);
         assert_eq!(parse_priority("-10").unwrap(), -10);
         for bad in ["", "-", "5\n", "abc", "+5", "1 2"] {
-            assert!(parse_priority(bad).is_err(), "expected err for {bad:?}");
+            let _err = parse_priority(bad).expect_err(&format!("expected err for {bad:?}"));
         }
     }
 

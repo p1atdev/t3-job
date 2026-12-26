@@ -1,3 +1,8 @@
+#![expect(
+    clippy::tests_outside_test_module,
+    reason = "integration test crate under tests/ is compiled only in test mode"
+)]
+
 mod common;
 
 use std::collections::BTreeMap;
@@ -9,6 +14,10 @@ use tempfile::TempDir;
 
 use common::{MockHttpServer, create_stateful_pueue, t3_job_bin};
 
+#[expect(
+    clippy::unwrap_used,
+    reason = "test helper panics on MCP I/O or JSON parse error"
+)]
 fn send_raw_line(
     stdin: &mut impl Write,
     stdout: &mut BufReader<std::process::ChildStdout>,
@@ -22,26 +31,35 @@ fn send_raw_line(
     serde_json::from_str(&resp_line).unwrap()
 }
 
+#[expect(
+    clippy::unwrap_used,
+    reason = "test helper panics on JSON serialization error"
+)]
 fn send_rpc(
     stdin: &mut impl Write,
     stdout: &mut BufReader<std::process::ChildStdout>,
-    msg: Value,
+    msg: &Value,
 ) -> Value {
-    let line = serde_json::to_string(&msg).unwrap();
+    let line = serde_json::to_string(msg).unwrap();
     send_raw_line(stdin, stdout, &line)
 }
 
+#[expect(
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    reason = "test helper panics on unexpected MCP response shape"
+)]
 fn call_tool(
     stdin: &mut impl Write,
     stdout: &mut BufReader<std::process::ChildStdout>,
     id: i64,
     name: &str,
-    arguments: Value,
+    arguments: &Value,
 ) -> (Value, bool) {
     let resp = send_rpc(
         stdin,
         stdout,
-        json!({
+        &json!({
             "jsonrpc": "2.0",
             "id": id,
             "method": "tools/call",
@@ -65,6 +83,11 @@ fn call_tool(
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    clippy::cognitive_complexity,
+    reason = "full MCP JSON-RPC lifecycle end-to-end test over one stdio session"
+)]
 fn mcp_stdio_full_e2e_lifecycle_and_hardening() {
     let tmp = TempDir::new().unwrap();
     let state_dir = tmp.path().join("state");
@@ -114,7 +137,7 @@ fn mcp_stdio_full_e2e_lifecycle_and_hardening() {
     let init_unsupported = send_rpc(
         &mut stdin,
         &mut stdout,
-        json!({
+        &json!({
             "jsonrpc": "2.0",
             "id": 1,
             "method": "initialize",
@@ -144,7 +167,7 @@ fn mcp_stdio_full_e2e_lifecycle_and_hardening() {
     let ping = send_rpc(
         &mut stdin,
         &mut stdout,
-        json!({"jsonrpc": "2.0", "id": 100, "method": "ping"}),
+        &json!({"jsonrpc": "2.0", "id": 100, "method": "ping"}),
     );
     assert_eq!(ping["id"], 100);
     assert!(ping.get("error").is_none());
@@ -162,7 +185,7 @@ fn mcp_stdio_full_e2e_lifecycle_and_hardening() {
     let list_resp = send_rpc(
         &mut stdin,
         &mut stdout,
-        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+        &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
     );
     assert_eq!(list_resp["id"], 2);
     let tools = list_resp["result"]["tools"].as_array().unwrap();
@@ -185,7 +208,7 @@ fn mcp_stdio_full_e2e_lifecycle_and_hardening() {
         &mut stdout,
         3,
         "job_bind_hook",
-        json!({
+        &json!({
             "alias": "bad",
             "webhook_url": "http://evil.example/tok_secret_123"
         }),
@@ -199,7 +222,7 @@ fn mcp_stdio_full_e2e_lifecycle_and_hardening() {
         &mut stdout,
         4,
         "job_bind_hook",
-        json!({
+        &json!({
             "alias": "thread-main",
             "webhook_url": format!("{}/t3/wh_secret_777", server.base_url()),
             "secret": "mcp_secret_999",
@@ -221,7 +244,7 @@ fn mcp_stdio_full_e2e_lifecycle_and_hardening() {
         &mut stdout,
         40,
         "job_submit",
-        json!({
+        &json!({
             "command": ["echo", "hi"],
             "watch_hook": "thread-main"
         }),
@@ -235,7 +258,7 @@ fn mcp_stdio_full_e2e_lifecycle_and_hardening() {
         &mut stdout,
         5,
         "job_submit",
-        json!({
+        &json!({
             "jobs": [
                 {
                     "group": "gpu",
@@ -268,7 +291,7 @@ fn mcp_stdio_full_e2e_lifecycle_and_hardening() {
         &mut stdout,
         51,
         "job_bind_hook",
-        json!({
+        &json!({
             "alias": "thread-main",
             "webhook_url": format!("{}/t3/other_thread", server.base_url())
         }),
@@ -282,7 +305,7 @@ fn mcp_stdio_full_e2e_lifecycle_and_hardening() {
         &mut stdout,
         6,
         "job_watch",
-        json!({
+        &json!({
             "action": "add",
             "task_ids": [5],
             "hook_alias": "thread-main",
@@ -298,7 +321,7 @@ fn mcp_stdio_full_e2e_lifecycle_and_hardening() {
         &mut stdout,
         7,
         "job_watch",
-        json!({ "action": "list" }),
+        &json!({ "action": "list" }),
     );
     assert!(!is_err);
     assert_eq!(w_list["watchers"].as_array().unwrap().len(), 2);
@@ -308,7 +331,7 @@ fn mcp_stdio_full_e2e_lifecycle_and_hardening() {
         &mut stdout,
         8,
         "job_watch",
-        json!({ "action": "cancel", "watch_id": extra_watch_id }),
+        &json!({ "action": "cancel", "watch_id": extra_watch_id }),
     );
     assert!(!is_err);
     assert_eq!(w_cancel["cancelled"], true);
@@ -320,7 +343,7 @@ fn mcp_stdio_full_e2e_lifecycle_and_hardening() {
         &mut stdout,
         81,
         "job_watch",
-        json!({
+        &json!({
             "action": "add",
             "task_ids": [6],
             "hook_alias": "thread-main"
@@ -335,7 +358,7 @@ fn mcp_stdio_full_e2e_lifecycle_and_hardening() {
         &mut stdout,
         82,
         "job_watch",
-        json!({ "action": "retry", "watch_id": w6_id }),
+        &json!({ "action": "retry", "watch_id": w6_id }),
     );
     assert!(!is_err, "unexpected error: {w6_retry}");
     assert_eq!(w6_retry["retried"], 1);
@@ -347,7 +370,7 @@ fn mcp_stdio_full_e2e_lifecycle_and_hardening() {
         &mut stdout,
         9,
         "job_status",
-        json!({ "group": "gpu", "include_watchers": true }),
+        &json!({ "group": "gpu", "include_watchers": true }),
     );
     assert!(!is_err, "unexpected error: {st}");
     let gpu_tasks = st["tasks"].as_array().unwrap();
@@ -360,7 +383,7 @@ fn mcp_stdio_full_e2e_lifecycle_and_hardening() {
         &mut stdout,
         10,
         "job_log",
-        json!({ "task_id": 5, "lines": 10, "max_bytes": 120 }),
+        &json!({ "task_id": 5, "lines": 10, "max_bytes": 120 }),
     );
     assert!(!is_err, "unexpected error: {log_res}");
     assert_eq!(log_res["truncated"], true);
@@ -375,7 +398,7 @@ fn mcp_stdio_full_e2e_lifecycle_and_hardening() {
         &mut stdout,
         101,
         "job_log",
-        json!({ "task_id": 5, "lines": 1, "max_bytes": 64 }),
+        &json!({ "task_id": 5, "lines": 1, "max_bytes": 64 }),
     );
     assert!(!is_err, "unexpected error: {log_1}");
     assert!(log_1["log"].as_str().unwrap().lines().count() <= 1);
@@ -386,7 +409,7 @@ fn mcp_stdio_full_e2e_lifecycle_and_hardening() {
         &mut stdout,
         102,
         "job_log",
-        json!({ "task_id": 6 }),
+        &json!({ "task_id": 6 }),
     );
     assert!(!is_err, "unexpected error: {log_null}");
     assert_eq!(log_null["log"], "");
@@ -398,7 +421,7 @@ fn mcp_stdio_full_e2e_lifecycle_and_hardening() {
         &mut stdout,
         103,
         "job_log",
-        json!({ "task_id": 99999 }),
+        &json!({ "task_id": 99999 }),
     );
     assert!(is_err);
     assert!(log_missing.as_str().unwrap().contains("not found"));
@@ -409,7 +432,7 @@ fn mcp_stdio_full_e2e_lifecycle_and_hardening() {
         &mut stdout,
         104,
         "job_log",
-        json!({ "task_id": 5, "lines": 0 }),
+        &json!({ "task_id": 5, "lines": 0 }),
     );
     assert!(is_err);
     let (_, is_err) = call_tool(
@@ -417,7 +440,7 @@ fn mcp_stdio_full_e2e_lifecycle_and_hardening() {
         &mut stdout,
         105,
         "job_log",
-        json!({ "task_id": 5, "max_bytes": 16 }),
+        &json!({ "task_id": 5, "max_bytes": 16 }),
     );
     assert!(is_err);
 
@@ -427,7 +450,7 @@ fn mcp_stdio_full_e2e_lifecycle_and_hardening() {
         &mut stdout,
         11,
         "job_cancel",
-        json!({
+        &json!({
             "task_ids": [100],
             "watch_id": batch_watch_id,
             "hook_alias": "thread-main"

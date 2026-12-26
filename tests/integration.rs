@@ -1,3 +1,8 @@
+#![expect(
+    clippy::tests_outside_test_module,
+    reason = "integration test crate under tests/ is compiled only in test mode"
+)]
+
 mod common;
 
 use std::collections::BTreeMap;
@@ -14,6 +19,11 @@ use tempfile::TempDir;
 use common::{MockHttpServer, create_capture_pueue, create_stateful_pueue, t3_job_bin};
 use t3_job::security::{SignatureEncoding, sign_payload};
 
+#[expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "test helper panics on process spawn or stdin pipe failure"
+)]
 fn run_cli(
     state_dir: &Path,
     pueue_bin: Option<&Path>,
@@ -57,6 +67,11 @@ fn run_cli(
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    clippy::cognitive_complexity,
+    reason = "multi-step end-to-end integration test sharing stateful mock queue"
+)]
 fn submit_quoting_flock_fd_close_cuda_bash_dash_and_validation() {
     let tmp = TempDir::new().unwrap();
     let state_dir = tmp.path().join("state");
@@ -368,6 +383,11 @@ fn submit_quoting_flock_fd_close_cuda_bash_dash_and_validation() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    clippy::cognitive_complexity,
+    reason = "multi-step end-to-end integration test sharing stateful mock queue"
+)]
 fn config_toml_profiles_default_env_racing_compat_and_guards() {
     let tmp = TempDir::new().unwrap();
     let state_dir = tmp.path().join("state");
@@ -495,7 +515,7 @@ PYTORCH_CUDA_ALLOC_CONF = "expandable_segments:True"
         &[("RACING_JOB_HISTORY_FILE", custom_hist.to_str().unwrap())],
     );
     assert!(h0.status.success());
-    assert!(h0.stdout.is_empty());
+    assert_eq!(h0.stdout, b"");
 
     let h1 = run_cli(
         &state_dir,
@@ -557,6 +577,11 @@ PYTORCH_CUDA_ALLOC_CONF = "expandable_segments:True"
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    clippy::cognitive_complexity,
+    reason = "multi-step end-to-end integration test sharing stateful mock queue"
+)]
 fn hook_security_permissions_symlink_invalid_urls_headers_and_redaction() {
     let tmp = TempDir::new().unwrap();
     let state_dir = tmp.path().join("state");
@@ -774,6 +799,11 @@ fn hook_security_permissions_symlink_invalid_urls_headers_and_redaction() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    clippy::cognitive_complexity,
+    reason = "multi-step end-to-end integration test sharing stateful mock queue"
+)]
 fn watch_modes_hmac_log_truncation_immediate_fire_and_parallel_dedup() {
     let tmp = TempDir::new().unwrap();
     let state_dir = tmp.path().join("state");
@@ -1297,6 +1327,11 @@ fn loopback_bypasses_http_proxy_and_never_follows_302_redirects() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    clippy::cognitive_complexity,
+    reason = "multi-step end-to-end integration test sharing stateful mock queue"
+)]
 fn watcher_unknown_id_pueue_reset_reuse_and_delivery_retry() {
     let tmp = TempDir::new().unwrap();
     let state_dir = tmp.path().join("state");
@@ -1549,6 +1584,11 @@ fn webhook_transient_retry_and_callback_symlink_protection() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    clippy::cognitive_complexity,
+    reason = "multi-step end-to-end integration test sharing stateful mock queue"
+)]
 fn submit_with_watch_hook_secret_file_hook_prune_and_setup_groups() {
     let tmp = TempDir::new().unwrap();
     let state_dir = tmp.path().join("state");
@@ -1847,6 +1887,11 @@ fn r2_pueue_reset_ghost_id_rejected_fail_closed() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    clippy::cognitive_complexity,
+    reason = "multi-step end-to-end integration test sharing stateful mock queue"
+)]
 fn r2_expired_hook_retry_full_payload_each_mode_continuation_and_inflight_dedup() {
     let tmp = TempDir::new().unwrap();
     let state_dir = tmp.path().join("state");
@@ -2115,6 +2160,10 @@ fn r2_expired_hook_retry_full_payload_each_mode_continuation_and_inflight_dedup(
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "multi-step end-to-end integration test sharing stateful mock queue"
+)]
 fn r2_config_symlink_dangling_history_symlink_control_chars_and_unknown_fields() {
     let tmp = TempDir::new().unwrap();
     let state_dir = tmp.path().join("state");

@@ -1,4 +1,13 @@
-#![allow(dead_code)]
+#![expect(
+    dead_code,
+    reason = "shared helpers are used selectively across integration test targets"
+)]
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    reason = "integration test harness helpers panic directly on setup or I/O failure"
+)]
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
@@ -12,11 +21,11 @@ use std::thread::{self, JoinHandle};
 
 use serde_json::{Value, json};
 
-pub fn t3_job_bin() -> PathBuf {
+pub(crate) fn t3_job_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_t3-job"))
 }
 
-pub fn create_capture_pueue(dir: &Path) -> (PathBuf, PathBuf) {
+pub(crate) fn create_capture_pueue(dir: &Path) -> (PathBuf, PathBuf) {
     let captured = dir.join("captured_argv.json");
     let bin = dir.join("fake-capture-pueue");
     let script = format!(
@@ -33,13 +42,13 @@ print("42")
     (bin, captured)
 }
 
-pub struct StatefulMockPueue {
-    pub bin_path: PathBuf,
+pub(crate) struct StatefulMockPueue {
+    pub(crate) bin_path: PathBuf,
     state_file: PathBuf,
 }
 
 impl StatefulMockPueue {
-    pub fn set_task(&self, id: u64, task_json: Value) {
+    pub(crate) fn set_task(&self, id: u64, task_json: Value) {
         let mut data: Value =
             serde_json::from_str(&fs::read_to_string(&self.state_file).unwrap()).unwrap();
         data["tasks"]
@@ -53,7 +62,7 @@ impl StatefulMockPueue {
         .unwrap();
     }
 
-    pub fn remove_task(&self, id: u64) {
+    pub(crate) fn remove_task(&self, id: u64) {
         let mut data: Value =
             serde_json::from_str(&fs::read_to_string(&self.state_file).unwrap()).unwrap();
         data["tasks"]
@@ -67,7 +76,7 @@ impl StatefulMockPueue {
         .unwrap();
     }
 
-    pub fn set_log(&self, id: u64, log: &str) {
+    pub(crate) fn set_log(&self, id: u64, log: &str) {
         let mut data: Value =
             serde_json::from_str(&fs::read_to_string(&self.state_file).unwrap()).unwrap();
         data["logs"]
@@ -81,7 +90,7 @@ impl StatefulMockPueue {
         .unwrap();
     }
 
-    pub fn set_log_null(&self, id: u64) {
+    pub(crate) fn set_log_null(&self, id: u64) {
         let mut data: Value =
             serde_json::from_str(&fs::read_to_string(&self.state_file).unwrap()).unwrap();
         data["logs"]
@@ -95,7 +104,7 @@ impl StatefulMockPueue {
         .unwrap();
     }
 
-    pub fn killed_ids(&self) -> Vec<u64> {
+    pub(crate) fn killed_ids(&self) -> Vec<u64> {
         let data: Value =
             serde_json::from_str(&fs::read_to_string(&self.state_file).unwrap()).unwrap();
         data["killed"]
@@ -111,7 +120,7 @@ impl StatefulMockPueue {
 /// - `log --json <tid>` returns `{}` when `tid` does not exist in `tasks`
 /// - `log --json <tid>` includes `task.envs` with a canary secret (`SECRET_TASK_ENV`)
 /// - `log --json <tid>` supports `output: null` when task has no log output
-pub fn create_stateful_pueue(
+pub(crate) fn create_stateful_pueue(
     dir: &Path,
     initial_tasks: &BTreeMap<u64, Value>,
     initial_logs: &BTreeMap<u64, String>,
@@ -224,21 +233,21 @@ with open(STATE, "r+", encoding="utf-8") as fh:
 }
 
 #[derive(Debug, Clone)]
-pub struct RecordedRequest {
-    pub method: String,
-    pub path: String,
-    pub headers: BTreeMap<String, String>,
-    pub body: Vec<u8>,
+pub(crate) struct RecordedRequest {
+    pub(crate) method: String,
+    pub(crate) path: String,
+    pub(crate) headers: BTreeMap<String, String>,
+    pub(crate) body: Vec<u8>,
 }
 
 #[derive(Debug, Clone)]
-pub struct QueuedResponse {
-    pub status: u16,
-    pub location: Option<String>,
-    pub delay_ms: u64,
+pub(crate) struct QueuedResponse {
+    pub(crate) status: u16,
+    pub(crate) location: Option<String>,
+    pub(crate) delay_ms: u64,
 }
 
-pub struct MockHttpServer {
+pub(crate) struct MockHttpServer {
     addr: String,
     received: Arc<Mutex<Vec<RecordedRequest>>>,
     responses: Arc<Mutex<VecDeque<QueuedResponse>>>,
@@ -247,7 +256,7 @@ pub struct MockHttpServer {
 }
 
 impl MockHttpServer {
-    pub fn start() -> Self {
+    pub(crate) fn start() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap().to_string();
@@ -286,10 +295,9 @@ impl MockHttpServer {
                                 503 => "Service Unavailable",
                                 _ => "Status",
                             };
-                            let loc_hdr = match q.location {
-                                Some(loc) => format!("Location: {loc}\r\n"),
-                                None => String::new(),
-                            };
+                            let loc_hdr = q
+                                .location
+                                .map_or_else(String::new, |loc| format!("Location: {loc}\r\n"));
                             let resp = format!(
                                 "HTTP/1.1 {} {reason}\r\n{loc_hdr}Content-Length: 2\r\nConnection: close\r\n\r\nok",
                                 q.status
@@ -315,19 +323,19 @@ impl MockHttpServer {
         }
     }
 
-    pub fn base_url(&self) -> String {
+    pub(crate) fn base_url(&self) -> String {
         format!("http://{}", self.addr)
     }
 
-    pub fn received(&self) -> Vec<RecordedRequest> {
+    pub(crate) fn received(&self) -> Vec<RecordedRequest> {
         self.received.lock().unwrap().clone()
     }
 
-    pub fn clear(&self) {
+    pub(crate) fn clear(&self) {
         self.received.lock().unwrap().clear();
     }
 
-    pub fn queue_statuses(&self, codes: &[u16]) {
+    pub(crate) fn queue_statuses(&self, codes: &[u16]) {
         let mut q = self.responses.lock().unwrap();
         for &c in codes {
             q.push_back(QueuedResponse {
@@ -338,7 +346,7 @@ impl MockHttpServer {
         }
     }
 
-    pub fn queue_delayed_status(&self, status: u16, delay_ms: u64) {
+    pub(crate) fn queue_delayed_status(&self, status: u16, delay_ms: u64) {
         let mut q = self.responses.lock().unwrap();
         q.push_back(QueuedResponse {
             status,
@@ -347,7 +355,7 @@ impl MockHttpServer {
         });
     }
 
-    pub fn queue_redirect(&self, location: &str) {
+    pub(crate) fn queue_redirect(&self, location: &str) {
         let mut q = self.responses.lock().unwrap();
         q.push_back(QueuedResponse {
             status: 302,
