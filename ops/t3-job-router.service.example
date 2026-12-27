@@ -1,0 +1,18 @@
+[Unit]
+Description=t3-job deterministic LLM-free OpenAI-compatible router (loopback only)
+Before=t3code.service
+
+[Service]
+Type=simple
+UnsetEnvironment=T3CODE_THREAD_ID
+ExecStart=%h/.local/bin/t3-job router --bind 127.0.0.1:18789 --model-id t3-job-router --api-key-file %h/.config/t3-job/router.key
+Restart=on-failure
+RestartSec=2
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+TasksMax=64
+MemoryMax=64M
+
+[Install]
+WantedBy=default.target

@@ -17,6 +17,7 @@ MemorySwapMax=0
 OOMScoreAdjust=800
 OOMPolicy=continue
 Environment="PATH=%h/.local/bin:%h/.cargo/bin:%h/.bun/bin:/usr/local/bin:/usr/bin:/bin"
+UnsetEnvironment=T3CODE_THREAD_ID T3_JOB_DEFAULT_HOOK
 ExecStart=%h/.local/bin/pueued -v
 
 [Install]

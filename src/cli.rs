@@ -6,10 +6,11 @@ use clap::{Args, Parser, Subcommand};
 use serde::Deserialize;
 
 use crate::AppContext;
-use crate::config::parse_env_assignment;
+use crate::config::{current_thread_id_from_env, parse_env_assignment};
 use crate::fs_sec::{read_secret_file_utf8, read_secure_tail_lines};
 use crate::pueue::{SubmitRequest, parse_priority, parse_task_id_list, prepare_pueue_add};
-use crate::security::{SecretString, SignatureEncoding};
+use crate::router::{DEFAULT_ROUTER_BIND, DEFAULT_ROUTER_MODEL, RouterConfig, RouterServer};
+use crate::security::{SecretString, SignatureEncoding, validate_alias, validate_thread_id};
 use crate::store::{DEFAULT_LOG_TAIL_LINES, HookUpsertParams, WatchMode};
 use crate::watcher::{
     WatchSpec, add_watch_and_evaluate, handle_pueue_callback, retry_failed_dispatches,
@@ -102,6 +103,31 @@ pub enum Commands {
     },
     /// Run stdio JSON-RPC 2.0 MCP server
     Mcp,
+    /// Run deterministic LLM-free OpenAI-compatible router server for T3 Code auto-resume
+    Router(RouterArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct RouterArgs {
+    /// Loopback bind address (only `127.0.0.1` or `[::1]` allowed)
+    #[arg(long, default_value = DEFAULT_ROUTER_BIND)]
+    pub bind: String,
+
+    /// Advertised OpenAI-compatible model ID
+    #[arg(long, default_value = DEFAULT_ROUTER_MODEL)]
+    pub model_id: String,
+
+    /// Path to 0600 regular file containing Bearer API key (or set `T3_JOB_ROUTER_API_KEY`)
+    #[arg(long)]
+    pub api_key_file: Option<PathBuf>,
+
+    /// Explicit opt-in to run without Bearer API key authentication (not recommended)
+    #[arg(long)]
+    pub allow_unauthenticated: bool,
+
+    /// Optional router thread ID deny-listed from self-routing (or set `router_thread_id` in config.toml)
+    #[arg(long)]
+    pub router_thread_id: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -162,7 +188,11 @@ pub struct SubmitArgs {
     #[arg(long)]
     pub watch_hook: Option<String>,
 
-    /// Watcher trigger mode: all-or-fail (default), all, each
+    /// Target T3 thread ID to wake on completion (auto-detected from `T3CODE_THREAD_ID` if unset)
+    #[arg(long)]
+    pub thread_id: Option<String>,
+
+    /// Watcher trigger mode: all-or-fail (default), all, each, or none (opt out of `default_hook`)
     #[arg(long, default_value = "all-or-fail")]
     pub watch_mode: String,
 
@@ -302,9 +332,13 @@ pub struct WatchAddArgs {
     #[arg(long)]
     pub tasks: String,
 
-    /// Hook alias to notify
+    /// Hook alias to notify (defaults to config `default_hook` if omitted)
     #[arg(long)]
-    pub hook: String,
+    pub hook: Option<String>,
+
+    /// Target T3 thread ID (auto-detected from `T3CODE_THREAD_ID` if unset)
+    #[arg(long)]
+    pub thread_id: Option<String>,
 
     /// Trigger mode: all-or-fail (default), all, each
     #[arg(long, default_value = "all-or-fail")]
@@ -424,7 +458,54 @@ pub fn run(cli: Cli) -> Result<i32> {
             crate::mcp::run_stdio_server(&ctx)?;
             Ok(0)
         }
+        Commands::Router(args) => cmd_router(&ctx, args),
     }
+}
+
+fn cmd_router(ctx: &AppContext, args: RouterArgs) -> Result<i32> {
+    let bind: std::net::SocketAddr = args
+        .bind
+        .parse()
+        .with_context(|| format!("invalid --bind socket address '{}'", args.bind))?;
+    let api_key = match &args.api_key_file {
+        Some(path) => {
+            let raw = read_secret_file_utf8(path, MAX_STDIN_SECRET_BYTES)?;
+            let trimmed = raw.trim().to_string();
+            if trimmed.is_empty() {
+                bail!("router API key file {} is empty", path.display());
+            }
+            Some(SecretString::new(trimmed))
+        }
+        None => std::env::var("T3_JOB_ROUTER_API_KEY")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(SecretString::new),
+    };
+    if api_key.is_none() && !args.allow_unauthenticated {
+        bail!(
+            "refusing to start t3-job router without Bearer API key authentication (pass --api-key-file <0600-file>, set T3_JOB_ROUTER_API_KEY, or explicitly pass --allow-unauthenticated)"
+        );
+    }
+    let router_thread_id = args
+        .router_thread_id
+        .or_else(|| ctx.config.effective_router_thread_id());
+    if let Some(tid) = &router_thread_id {
+        validate_thread_id(tid)?;
+    }
+    let server = RouterServer::bind(
+        ctx.paths.clone(),
+        RouterConfig {
+            bind,
+            model_id: args.model_id,
+            api_key,
+            router_thread_id,
+        },
+    )?;
+    let addr = server.local_addr()?;
+    eprintln!("t3-job router listening on http://{addr}/v1");
+    server.serve_forever()?;
+    Ok(0)
 }
 
 fn cmd_submit(ctx: &AppContext, args: SubmitArgs) -> Result<i32> {
@@ -445,7 +526,16 @@ fn cmd_submit(ctx: &AppContext, args: SubmitArgs) -> Result<i32> {
         env_pairs.push(parse_env_assignment(raw)?);
     }
 
-    let watch_mode = WatchMode::parse(&args.watch_mode)?;
+    let effective_thread_id = args.thread_id.or_else(current_thread_id_from_env);
+    if let Some(tid) = &effective_thread_id {
+        validate_thread_id(tid)?;
+    }
+    let (effective_watch_hook, watch_mode) = resolve_cli_submit_watch(
+        ctx,
+        args.watch_hook,
+        &args.watch_mode,
+        effective_thread_id.is_some(),
+    )?;
 
     let req = SubmitRequest {
         group: args.group,
@@ -465,40 +555,31 @@ fn cmd_submit(ctx: &AppContext, args: SubmitArgs) -> Result<i32> {
 
     let prepared = prepare_pueue_add(&ctx.config, &req)?;
 
-    // Validate hook alias up-front before enqueuing so we never leave orphan tasks.
-    if let Some(alias) = &args.watch_hook {
-        let store = ctx.open_store()?;
-        let hooks = store.list_hooks()?;
-        let found = hooks.iter().find(|h| h.alias == *alias);
-        match found {
-            None => bail!("unknown --watch-hook alias '{alias}'"),
-            Some(h) if h.expired => bail!("--watch-hook alias '{alias}' has expired"),
-            Some(_) => {}
+    // Validate hook alias and router self-routing guard before enqueuing so we never leave orphan tasks.
+    if let Some(alias) = &effective_watch_hook {
+        if let Some(tid) = &effective_thread_id
+            && ctx.config.effective_router_thread_id().as_deref() == Some(tid.as_str())
+        {
+            bail!("refusing to target router_thread_id '{tid}' for completion notifications");
         }
+        ensure_valid_active_hook(ctx, alias)?;
     }
 
     if args.dry_run {
-        let line = prepared.format_dry_run(ctx.pueue.bin());
-        if args.json {
-            let out = serde_json::json!({
-                "dry_run": true,
-                "group": prepared.group,
-                "cwd": prepared.cwd,
-                "command": line,
-                "pueue_args": prepared.pueue_args,
-                "watch_hook": args.watch_hook,
-                "watch_mode": args.watch_hook.as_ref().map(|_| watch_mode.as_str()),
-            });
-            println!("{}", serde_json::to_string_pretty(&out)?);
-        } else {
-            println!("{line}");
-        }
+        print_submit_dry_run(
+            ctx,
+            &prepared,
+            effective_watch_hook.as_deref(),
+            effective_thread_id.as_deref(),
+            watch_mode,
+            args.json,
+        )?;
         return Ok(0);
     }
 
     let task_id = ctx.pueue.add(&prepared)?;
 
-    let watch_res = if let Some(alias) = &args.watch_hook {
+    let watch_res = if let Some(alias) = &effective_watch_hook {
         let mut store = ctx.open_store()?;
         let watch_label = args.watch_label.or(args.label);
         Some(add_watch_and_evaluate(
@@ -510,6 +591,7 @@ fn cmd_submit(ctx: &AppContext, args: SubmitArgs) -> Result<i32> {
                 task_ids: &[task_id],
                 mode: watch_mode,
                 label: watch_label,
+                thread_id: effective_thread_id,
                 log_tail_lines: args.log_tail_lines,
             },
         )?)
@@ -537,6 +619,67 @@ fn cmd_submit(ctx: &AppContext, args: SubmitArgs) -> Result<i32> {
         }
     }
     Ok(0)
+}
+
+fn resolve_cli_submit_watch(
+    ctx: &AppContext,
+    watch_hook: Option<String>,
+    watch_mode_raw: &str,
+    has_thread_id: bool,
+) -> Result<(Option<String>, WatchMode)> {
+    if watch_mode_raw.trim().eq_ignore_ascii_case("none") {
+        if watch_hook.is_some() {
+            bail!("cannot combine --watch-hook with --watch-mode none");
+        }
+        return Ok((None, WatchMode::AllOrFail));
+    }
+    let mode = WatchMode::parse(watch_mode_raw)?;
+    let alias = watch_hook.or_else(|| {
+        if has_thread_id {
+            ctx.config.effective_default_hook()
+        } else {
+            None
+        }
+    });
+    Ok((alias, mode))
+}
+
+fn print_submit_dry_run(
+    ctx: &AppContext,
+    prepared: &crate::pueue::PreparedPueueAdd,
+    watch_hook: Option<&str>,
+    thread_id: Option<&str>,
+    watch_mode: WatchMode,
+    json_out: bool,
+) -> Result<()> {
+    let line = prepared.format_dry_run(ctx.pueue.bin());
+    if json_out {
+        let out = serde_json::json!({
+            "dry_run": true,
+            "group": prepared.group,
+            "cwd": prepared.cwd,
+            "command": line,
+            "pueue_args": prepared.pueue_args,
+            "watch_hook": watch_hook,
+            "thread_id": thread_id,
+            "watch_mode": watch_hook.map(|_| watch_mode.as_str()),
+        });
+        println!("{}", serde_json::to_string_pretty(&out)?);
+    } else {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+fn ensure_valid_active_hook(ctx: &AppContext, alias: &str) -> Result<()> {
+    validate_alias(alias)?;
+    let store = ctx.open_store()?;
+    let hooks = store.list_hooks()?;
+    match hooks.iter().find(|h| h.alias == alias) {
+        None => bail!("unknown --watch-hook alias '{alias}'"),
+        Some(h) if h.expired => bail!("--watch-hook alias '{alias}' has expired"),
+        Some(_) => Ok(()),
+    }
 }
 
 fn cmd_pause(ctx: &AppContext, args: PauseArgs) -> Result<i32> {
@@ -822,16 +965,37 @@ fn cmd_watch_add(
 ) -> Result<()> {
     let task_ids = parse_task_id_list(&args.tasks)
         .map_err(|_| anyhow::anyhow!("invalid --tasks id list: {}", args.tasks))?;
+    let thread_id = args.thread_id.or_else(current_thread_id_from_env);
+    if let Some(tid) = &thread_id {
+        validate_thread_id(tid)?;
+        if ctx.config.effective_router_thread_id().as_deref() == Some(tid.as_str()) {
+            bail!("refusing to target router_thread_id '{tid}' for completion notifications");
+        }
+    }
+    let hook = if let Some(explicit) = args.hook {
+        explicit
+    } else if let Some(default_h) = ctx.config.effective_default_hook() {
+        if thread_id.is_none() {
+            bail!(
+                "--thread-id (or T3CODE_THREAD_ID) is required when using `default_hook` '{default_h}'; pass --hook explicitly for direct webhooks"
+            );
+        }
+        default_h
+    } else {
+        bail!("--hook is required (or configure `default_hook` in config.toml)");
+    };
+    validate_alias(&hook)?;
     let mode = WatchMode::parse(&args.mode)?;
     let res = add_watch_and_evaluate(
         store,
         &ctx.pueue,
         &ctx.webhook,
         WatchSpec {
-            hook_alias: &args.hook,
+            hook_alias: &hook,
             task_ids: &task_ids,
             mode,
             label: args.label,
+            thread_id,
             log_tail_lines: args.log_tail_lines,
         },
     )?;

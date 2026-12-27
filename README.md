@@ -95,7 +95,29 @@ Exposed MCP tools (6 tools sharing the exact same core as the CLI):
 5. `job_log` — Trailing task log with line (`1..=500`) and byte (`64..=65536`) caps.
 6. `job_cancel` — Kill task(s) and/or cancel a watcher or remove a hook alias.
 
-### 2. Recommended Thread Auto-Resume Workflow
+### 2. Zero-Setup Auto-Resume via Deterministic LLM-Free Router (`t3-job router`) — Recommended when T3 Connect is OFF
+
+Instead of creating and cleaning up a webhook in every thread (which also requires T3 Connect to return `webhookUrl` from `schedule_task`), you can wire **one** shared loopback webhook to `t3-job`'s built-in deterministic OpenAI-compatible router (`t3-job router`, zero LLM inference/tokens, strict SQLite `dispatch_id` verification, allowlisted `t3_thread_send` only):
+
+1. **Generate a `0600` router Bearer key and run `t3-job router` on loopback (`systemd --user`)**:
+   ```bash
+   install -d -m 0700 ~/.config/t3-job
+   umask 077 && openssl rand -hex 32 > ~/.config/t3-job/router.key
+   cp ops/t3-job-router.service.example ~/.config/systemd/user/t3-job-router.service
+   systemctl --user daemon-reload
+   systemctl --user enable --now t3-job-router.service
+   curl -sS http://127.0.0.1:18789/health
+   ```
+   (Note: `t3-job router` requires `--api-key-file` or `T3_JOB_ROUTER_API_KEY` by default unless `--allow-unauthenticated` is explicitly passed. Keep `UnsetEnvironment=T3CODE_THREAD_ID` in daemon units so shared daemons never inherit a stale thread ID.)
+2. **Add an OpenCode custom OpenAI-compatible provider** pointing to `http://127.0.0.1:18789/v1` with model `t3-job-router` and the `apiKey` from `~/.config/t3-job/router.key`.
+3. **Create one pinned router thread in T3 Code** (`full-access`, model = `t3-job-router`) with one Webhook Scheduled Task (`bindToCurrentThread: true`, `freshSession: true`, `dedupe.replayKey: "{{body.dispatch_id}}"`, prompt: `dispatch_id={{body.dispatch_id}}`), copy its loopback URL from T3 Settings, and register it once:
+   ```bash
+   printf '%s\n' 'http://127.0.0.1:<port>/...' | t3-job hook set router --url-stdin --ttl-days 0
+   ```
+4. **Enable `default_hook = "router"` (and optionally `router_thread_id = "<router-thread-id>"`) in `~/.config/t3-job/config.toml`**.
+   From then on, any T3 thread simply calls `job_submit` and ends its turn: `t3-job` automatically records `T3CODE_THREAD_ID`, attaches the `router` watcher (pass `watch_mode: "none"` or `T3_JOB_DEFAULT_HOOK=none` to opt out), and on completion/fail-fast the deterministic router forwards `t3_thread_send(mode: "auto")` directly back to the originating thread.
+
+### 3. Alternative: Per-Thread Direct Webhook Workflow (requires T3 Connect)
 
 1. **Once per thread**, call T3 Code's `schedule_task`:
    - `webhookUrl` is returned **at creation time only** when T3 Connect and run permission are enabled (otherwise retrieve it in T3 Settings).
@@ -155,9 +177,11 @@ Exposed MCP tools (6 tools sharing the exact same core as the CLI):
 ## CLI Quick Reference
 
 ```bash
-# Submit jobs (both with `--` and trailing command syntax supported)
-id1=$(t3-job submit -g gpu -l train-1 -- uv run python train.py)
-id2=$(t3-job submit -g cpu-heavy -l eval-1 --after "$id1" -- uv run python eval.py)
+# Submit jobs (both with `--` and trailing command syntax supported).
+# When `default_hook` is enabled inside a T3 thread, pass `--watch-mode none` on individual submits
+# if you plan to attach a single combined join barrier via `t3-job watch add` afterwards.
+id1=$(t3-job submit -g gpu -l train-1 --watch-mode none -- uv run python train.py)
+id2=$(t3-job submit -g cpu-heavy -l eval-1 --after "$id1" --watch-mode none -- uv run python eval.py)
 
 # Register a thread-specific hook safely via stdin (never pass URL/secret as CLI args)
 printf '%s\n' '{"webhook_url":"https://...","secret":"...","ttl_days":14}' \

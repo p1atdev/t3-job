@@ -7,7 +7,7 @@ use serde::Serialize;
 use crate::pueue::{DoneResult, PueueClient, PueueTaskInfo, TaskLifecycle};
 use crate::store::{
     ClaimHookState, ClaimedDispatch, HistoryRecord, MAX_LOG_TAIL_LINES, StateStore, WatchMode,
-    WatcherRecord,
+    WatcherCreateParams, WatcherRecord,
 };
 use crate::webhook::{DeliveryOutcome, WebhookClient};
 
@@ -19,6 +19,8 @@ pub struct WebhookPayload {
     pub event: String,
     pub watch_id: String,
     pub label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
     pub mode: WatchMode,
     pub outcome: String,
     pub triggered_by_task_id: Option<u64>,
@@ -75,6 +77,7 @@ pub struct WatchSpec<'a> {
     pub task_ids: &'a [u64],
     pub mode: WatchMode,
     pub label: Option<String>,
+    pub thread_id: Option<String>,
     pub log_tail_lines: u32,
 }
 
@@ -107,13 +110,14 @@ pub fn add_watch_and_evaluate(
         bail!("task ID(s) not found in pueue status: {unknown:?}");
     }
 
-    let watcher = store.create_watcher(
-        spec.hook_alias,
-        spec.task_ids,
-        spec.mode,
-        spec.label,
-        spec.log_tail_lines,
-    )?;
+    let watcher = store.create_watcher(WatcherCreateParams {
+        hook_alias: spec.hook_alias,
+        task_ids: spec.task_ids,
+        mode: spec.mode,
+        label: spec.label,
+        thread_id: spec.thread_id,
+        log_tail_lines: spec.log_tail_lines,
+    })?;
 
     // Re-query live status after watcher insert to close the narrow window between
     // pre-check and DB insert, keeping `eval_tasks` as fallback if cleaned concurrently.
@@ -430,6 +434,7 @@ fn build_payload(claimed: &ClaimedDispatch, pueue: &PueueClient) -> WebhookPaylo
         event: claimed.event.clone(),
         watch_id: claimed.watcher.id.clone(),
         label: claimed.watcher.label.clone(),
+        thread_id: claimed.watcher.thread_id.clone(),
         mode: claimed.watcher.mode,
         outcome: claimed.outcome.clone(),
         triggered_by_task_id: claimed.triggered_by_task_id,

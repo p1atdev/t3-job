@@ -13,7 +13,7 @@ use crate::fs_sec::{
 use crate::pueue::{DoneResult, PueueTaskInfo, TaskLifecycle};
 use crate::security::{
     SecretString, SignatureEncoding, random_id, redact_url, validate_alias, validate_header_name,
-    validate_signature_prefix, validate_webhook_url,
+    validate_signature_prefix, validate_thread_id, validate_webhook_url,
 };
 
 pub const DEFAULT_SIGNATURE_HEADER: &str = "X-T3-Job-Signature";
@@ -110,6 +110,8 @@ pub struct WatcherRecord {
     pub hook_alias: String,
     pub mode: WatchMode,
     pub label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
     pub task_ids: Vec<u64>,
     pub log_tail_lines: u32,
     pub state: String,
@@ -127,6 +129,30 @@ pub struct WatcherRecord {
     pub baseline_history_seq: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lease_expires_at: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct WatcherCreateParams<'a> {
+    pub hook_alias: &'a str,
+    pub task_ids: &'a [u64],
+    pub mode: WatchMode,
+    pub label: Option<String>,
+    pub thread_id: Option<String>,
+    pub log_tail_lines: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredDispatch {
+    pub id: i64,
+    pub watch_id: String,
+    pub hook_alias: String,
+    pub event: String,
+    pub outcome: String,
+    pub status: String,
+    pub payload_json: String,
+    pub thread_id: Option<String>,
+    pub watcher_state: Option<String>,
+    pub router_forwarded_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -236,7 +262,7 @@ impl StateStore {
         verify_optional_regular_0600(&shm_path)?;
         verify_optional_regular_0600(&journal_path)?;
 
-        let store = Self {
+        let mut store = Self {
             conn,
             db_path: paths.db_path.clone(),
             history_path: paths.history_path.clone(),
@@ -255,7 +281,7 @@ impl StateStore {
         &self.history_path
     }
 
-    fn init_schema(&self) -> Result<()> {
+    fn init_schema(&mut self) -> Result<()> {
         self.conn.execute_batch(
             r"
             CREATE TABLE IF NOT EXISTS hooks (
@@ -275,6 +301,7 @@ impl StateStore {
                 hook_alias TEXT NOT NULL,
                 mode TEXT NOT NULL,
                 label TEXT,
+                thread_id TEXT,
                 task_ids_json TEXT NOT NULL,
                 log_tail_lines INTEGER NOT NULL DEFAULT 30,
                 state TEXT NOT NULL,
@@ -313,7 +340,8 @@ impl StateStore {
                 error TEXT,
                 created_at TEXT NOT NULL,
                 completed_at TEXT,
-                lease_expires_at TEXT
+                lease_expires_at TEXT,
+                router_forwarded_at TEXT
             );
 
             CREATE INDEX IF NOT EXISTS idx_dispatches_watch ON dispatches(watch_id);
@@ -343,9 +371,8 @@ impl StateStore {
         Ok(())
     }
 
-    fn ensure_migrations(&self) -> Result<()> {
-        let watcher_cols = table_columns(&self.conn, "watchers")?;
-        for (col, ddl) in [
+    fn ensure_migrations(&mut self) -> Result<()> {
+        let watcher_migrations = [
             (
                 "baseline_history_seq",
                 "ALTER TABLE watchers ADD COLUMN baseline_history_seq INTEGER NOT NULL DEFAULT 0",
@@ -366,14 +393,12 @@ impl StateStore {
                 "last_error",
                 "ALTER TABLE watchers ADD COLUMN last_error TEXT",
             ),
-        ] {
-            if !watcher_cols.contains(col) {
-                self.conn.execute(ddl, [])?;
-            }
-        }
-
-        let dispatch_cols = table_columns(&self.conn, "dispatches")?;
-        for (col, ddl) in [
+            (
+                "thread_id",
+                "ALTER TABLE watchers ADD COLUMN thread_id TEXT",
+            ),
+        ];
+        let dispatch_migrations = [
             (
                 "event",
                 "ALTER TABLE dispatches ADD COLUMN event TEXT NOT NULL DEFAULT 'job.watch.completed'",
@@ -382,11 +407,41 @@ impl StateStore {
                 "lease_expires_at",
                 "ALTER TABLE dispatches ADD COLUMN lease_expires_at TEXT",
             ),
-        ] {
-            if !dispatch_cols.contains(col) {
-                self.conn.execute(ddl, [])?;
+            (
+                "router_forwarded_at",
+                "ALTER TABLE dispatches ADD COLUMN router_forwarded_at TEXT",
+            ),
+        ];
+
+        let watcher_cols = table_columns(&self.conn, "watchers")?;
+        let dispatch_cols = table_columns(&self.conn, "dispatches")?;
+        let needs_migration = watcher_migrations
+            .iter()
+            .any(|(c, _)| !watcher_cols.contains(*c))
+            || dispatch_migrations
+                .iter()
+                .any(|(c, _)| !dispatch_cols.contains(*c));
+        if !needs_migration {
+            return Ok(());
+        }
+
+        // Re-check inside an IMMEDIATE write transaction to prevent concurrent migration races.
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let watcher_cols_tx = table_columns(&tx, "watchers")?;
+        for (col, ddl) in watcher_migrations {
+            if !watcher_cols_tx.contains(col) {
+                tx.execute(ddl, [])?;
             }
         }
+        let dispatch_cols_tx = table_columns(&tx, "dispatches")?;
+        for (col, ddl) in dispatch_migrations {
+            if !dispatch_cols_tx.contains(col) {
+                tx.execute(ddl, [])?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -682,27 +737,23 @@ impl StateStore {
     ///
     /// Returns an error if inputs are invalid, the hook is missing or expired,
     /// or the SQLite transaction fails.
-    pub fn create_watcher(
-        &mut self,
-        hook_alias: &str,
-        task_ids: &[u64],
-        mode: WatchMode,
-        label: Option<String>,
-        log_tail_lines: u32,
-    ) -> Result<WatcherRecord> {
-        validate_alias(hook_alias)?;
-        if let Some(lbl) = &label {
+    pub fn create_watcher(&mut self, create: WatcherCreateParams<'_>) -> Result<WatcherRecord> {
+        validate_alias(create.hook_alias)?;
+        if let Some(lbl) = &create.label {
             reject_control_chars("watch label", lbl)?;
         }
-        if task_ids.is_empty() {
+        if let Some(tid) = &create.thread_id {
+            validate_thread_id(tid)?;
+        }
+        if create.task_ids.is_empty() {
             bail!("watch requires at least one task id");
         }
         let mut uniq: BTreeSet<u64> = BTreeSet::new();
-        for &id in task_ids {
+        for &id in create.task_ids {
             uniq.insert(id);
         }
         let sorted_ids: Vec<u64> = uniq.into_iter().collect();
-        let clamped_lines = log_tail_lines.min(MAX_LOG_TAIL_LINES);
+        let clamped_lines = create.log_tail_lines.min(MAX_LOG_TAIL_LINES);
 
         let now = Utc::now();
         let now_str = now.to_rfc3339();
@@ -712,14 +763,18 @@ impl StateStore {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let hook = load_hook_in_tx(&tx, hook_alias)?;
+        let hook = load_hook_in_tx(&tx, create.hook_alias)?;
         let Some(hook) = hook else {
             bail!(
-                "unknown hook alias '{hook_alias}' (register it with `t3-job hook set` or `job_bind_hook`)"
+                "unknown hook alias '{}' (register it with `t3-job hook set` or `job_bind_hook`)",
+                create.hook_alias
             );
         };
         if hook.is_expired_at(now) {
-            bail!("hook alias '{hook_alias}' has expired; re-register it before creating a watch");
+            bail!(
+                "hook alias '{}' has expired; re-register it before creating a watch",
+                create.hook_alias
+            );
         }
 
         let baseline_seq: i64 =
@@ -730,16 +785,17 @@ impl StateStore {
         tx.execute(
             r"
             INSERT INTO watchers (
-                id, hook_alias, mode, label, task_ids_json, log_tail_lines, state,
+                id, hook_alias, mode, label, thread_id, task_ids_json, log_tail_lines, state,
                 created_at, updated_at, fired_at, last_outcome, baseline_history_seq,
                 lease_expires_at, delivery_status, last_http_status, last_error
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'active', ?7, ?8, NULL, NULL, ?9, NULL, NULL, NULL, NULL)
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active', ?8, ?9, NULL, NULL, ?10, NULL, NULL, NULL, NULL)
             ",
             params![
                 &watch_id,
-                hook_alias,
-                mode.as_str(),
-                label.as_deref(),
+                create.hook_alias,
+                create.mode.as_str(),
+                create.label.as_deref(),
+                create.thread_id.as_deref(),
                 &task_ids_json,
                 i64::from(clamped_lines),
                 &now_str,
@@ -751,9 +807,10 @@ impl StateStore {
 
         Ok(WatcherRecord {
             id: watch_id,
-            hook_alias: hook_alias.to_string(),
-            mode,
-            label,
+            hook_alias: create.hook_alias.to_string(),
+            mode: create.mode,
+            label: create.label,
+            thread_id: create.thread_id,
             task_ids: sorted_ids,
             log_tail_lines: clamped_lines,
             state: "active".to_string(),
@@ -776,9 +833,9 @@ impl StateStore {
     /// Returns an error if querying the `watchers` table fails.
     pub fn list_watchers(&self, include_inactive: bool) -> Result<Vec<WatcherRecord>> {
         let sql = if include_inactive {
-            "SELECT id, hook_alias, mode, label, task_ids_json, log_tail_lines, state, created_at, updated_at, fired_at, last_outcome, delivery_status, last_http_status, last_error, baseline_history_seq, lease_expires_at FROM watchers ORDER BY created_at DESC"
+            "SELECT id, hook_alias, mode, label, task_ids_json, log_tail_lines, state, created_at, updated_at, fired_at, last_outcome, delivery_status, last_http_status, last_error, baseline_history_seq, lease_expires_at, thread_id FROM watchers ORDER BY created_at DESC"
         } else {
-            "SELECT id, hook_alias, mode, label, task_ids_json, log_tail_lines, state, created_at, updated_at, fired_at, last_outcome, delivery_status, last_http_status, last_error, baseline_history_seq, lease_expires_at FROM watchers WHERE state IN ('active', 'dispatching', 'delivery_failed') ORDER BY created_at DESC"
+            "SELECT id, hook_alias, mode, label, task_ids_json, log_tail_lines, state, created_at, updated_at, fired_at, last_outcome, delivery_status, last_http_status, last_error, baseline_history_seq, lease_expires_at, thread_id FROM watchers WHERE state IN ('active', 'dispatching', 'delivery_failed') ORDER BY created_at DESC"
         };
         let mut stmt = self.conn.prepare(sql)?;
         let rows = stmt.query_map([], map_watcher_row)?;
@@ -797,12 +854,75 @@ impl StateStore {
     pub fn get_watcher(&self, watch_id: &str) -> Result<Option<WatcherRecord>> {
         self.conn
             .query_row(
-                "SELECT id, hook_alias, mode, label, task_ids_json, log_tail_lines, state, created_at, updated_at, fired_at, last_outcome, delivery_status, last_http_status, last_error, baseline_history_seq, lease_expires_at FROM watchers WHERE id = ?1",
+                "SELECT id, hook_alias, mode, label, task_ids_json, log_tail_lines, state, created_at, updated_at, fired_at, last_outcome, delivery_status, last_http_status, last_error, baseline_history_seq, lease_expires_at, thread_id FROM watchers WHERE id = ?1",
                 params![watch_id],
                 map_watcher_row,
             )
             .optional()
             .map_err(Into::into)
+    }
+
+    /// Looks up a stored dispatch and its originating `thread_id` for deterministic routing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if querying SQLite fails.
+    pub fn get_dispatch_for_router(&self, dispatch_id: i64) -> Result<Option<StoredDispatch>> {
+        self.conn
+            .query_row(
+                r"
+                SELECT d.id, d.watch_id, d.hook_alias, d.event, d.outcome, d.status,
+                       d.payload_json, w.thread_id, w.state, d.router_forwarded_at
+                FROM dispatches d
+                LEFT JOIN watchers w ON w.id = d.watch_id
+                WHERE d.id = ?1
+                ",
+                params![dispatch_id],
+                |row| {
+                    Ok(StoredDispatch {
+                        id: row.get(0)?,
+                        watch_id: row.get(1)?,
+                        hook_alias: row.get(2)?,
+                        event: row.get(3)?,
+                        outcome: row.get(4)?,
+                        status: row.get(5)?,
+                        payload_json: row.get(6)?,
+                        thread_id: row.get(7)?,
+                        watcher_state: row.get(8)?,
+                        router_forwarded_at: row.get(9)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Atomically marks a dispatch as forwarded by the router (at-most-once guard).
+    ///
+    /// Returns `Ok(true)` iff this call transitioned `router_forwarded_at` from `NULL` to a timestamp.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the SQLite transaction fails.
+    pub fn claim_dispatch_for_router_forward(&mut self, dispatch_id: i64) -> Result<bool> {
+        let now_str = Utc::now().to_rfc3339();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let updated = tx.execute(
+            r"
+            UPDATE dispatches
+            SET router_forwarded_at = ?1
+            WHERE id = ?2
+              AND router_forwarded_at IS NULL
+              AND NOT EXISTS (
+                SELECT 1 FROM watchers w WHERE w.id = dispatches.watch_id AND w.state = 'cancelled'
+              )
+            ",
+            params![&now_str, dispatch_id],
+        )?;
+        tx.commit()?;
+        Ok(updated == 1)
     }
 
     /// Cancels an active, dispatching, or delivery-failed watcher.
@@ -1099,7 +1219,7 @@ impl StateStore {
                 continue;
             }
             tx.execute(
-                "UPDATE dispatches SET status = 'pending', lease_expires_at = ?1, error = NULL, completed_at = NULL WHERE id = ?2",
+                "UPDATE dispatches SET status = 'pending', lease_expires_at = ?1, router_forwarded_at = NULL, error = NULL, completed_at = NULL WHERE id = ?2",
                 params![&lease_str, dispatch_id],
             )?;
             tx.execute(
@@ -1156,14 +1276,14 @@ fn load_active_watchers(
     let mut watchers = Vec::new();
     if let Some(wid) = filter_watch_id {
         let mut stmt = tx.prepare(
-            "SELECT id, hook_alias, mode, label, task_ids_json, log_tail_lines, state, created_at, updated_at, fired_at, last_outcome, delivery_status, last_http_status, last_error, baseline_history_seq, lease_expires_at FROM watchers WHERE id = ?1 AND state = 'active'",
+            "SELECT id, hook_alias, mode, label, task_ids_json, log_tail_lines, state, created_at, updated_at, fired_at, last_outcome, delivery_status, last_http_status, last_error, baseline_history_seq, lease_expires_at, thread_id FROM watchers WHERE id = ?1 AND state = 'active'",
         )?;
         for r in stmt.query_map(params![wid], map_watcher_row)? {
             watchers.push(r?);
         }
     } else {
         let mut stmt = tx.prepare(
-            "SELECT id, hook_alias, mode, label, task_ids_json, log_tail_lines, state, created_at, updated_at, fired_at, last_outcome, delivery_status, last_http_status, last_error, baseline_history_seq, lease_expires_at FROM watchers WHERE state = 'active'",
+            "SELECT id, hook_alias, mode, label, task_ids_json, log_tail_lines, state, created_at, updated_at, fired_at, last_outcome, delivery_status, last_http_status, last_error, baseline_history_seq, lease_expires_at, thread_id FROM watchers WHERE state = 'active'",
         )?;
         for r in stmt.query_map([], map_watcher_row)? {
             watchers.push(r?);
@@ -1688,6 +1808,7 @@ fn map_watcher_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WatcherRecord> {
         hook_alias: row.get(1)?,
         mode,
         label: row.get(3)?,
+        thread_id: row.get(16)?,
         task_ids,
         log_tail_lines: i64_to_u32_sql(row.get(5)?, 5)?,
         state: row.get(6)?,

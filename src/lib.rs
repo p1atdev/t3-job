@@ -3,6 +3,7 @@ pub mod config;
 pub mod fs_sec;
 pub mod mcp;
 pub mod pueue;
+pub mod router;
 pub mod security;
 pub mod store;
 pub mod watcher;

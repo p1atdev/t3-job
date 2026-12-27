@@ -7,8 +7,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::AppContext;
+use crate::config::current_thread_id_from_env;
 use crate::pueue::{DoneResult, PreparedPueueAdd, SubmitRequest, prepare_pueue_add};
-use crate::security::{SecretString, SignatureEncoding};
+use crate::security::{SecretString, SignatureEncoding, validate_alias, validate_thread_id};
 use crate::store::{DEFAULT_LOG_TAIL_LINES, HookUpsertParams, WatchMode};
 use crate::watcher::{WatchSpec, add_watch_and_evaluate, retry_failed_dispatches};
 
@@ -175,6 +176,13 @@ fn handle_message(ctx: &AppContext, msg: &Value) -> Option<Value> {
                 .and_then(Value::as_str)
                 .filter(|v| SUPPORTED_PROTOCOL_VERSIONS.contains(v))
                 .unwrap_or(DEFAULT_PROTOCOL_VERSION);
+            let instructions = if ctx.config.effective_default_hook().is_some()
+                && current_thread_id_from_env().is_some()
+            {
+                "Project-agnostic Pueue job manager with automatic T3 thread resume via configured default_hook. Submit heavy jobs with job_submit and end your turn; completion or fail-fast failure automatically wakes this thread (no schedule_task or polling needed; pass watch_mode='none' to opt out)."
+            } else {
+                "Project-agnostic Pueue job manager. Register a thread-specific T3 webhook alias (e.g. 'thread-<short-id>') once via job_bind_hook, submit heavy jobs with job_submit (optionally binding hook_alias), then end your turn so the webhook automatically wakes the thread on completion or fail-fast failure."
+            };
             jsonrpc_ok(
                 &req_id,
                 &json!({
@@ -186,7 +194,7 @@ fn handle_message(ctx: &AppContext, msg: &Value) -> Option<Value> {
                         "name": "t3-job",
                         "version": env!("CARGO_PKG_VERSION")
                     },
-                    "instructions": "Project-agnostic Pueue job manager. Register a thread-specific T3 webhook alias (e.g. 'thread-<short-id>') once via job_bind_hook, submit heavy jobs with job_submit (optionally binding hook_alias), then end your turn so the webhook automatically wakes the thread on completion or fail-fast failure."
+                    "instructions": instructions
                 }),
             )
         }
@@ -302,6 +310,8 @@ struct JobSubmitInput {
     #[serde(default)]
     hook_alias: Option<String>,
     #[serde(default)]
+    thread_id: Option<String>,
+    #[serde(default)]
     watch_mode: Option<String>,
     #[serde(default)]
     watch_label: Option<String>,
@@ -313,20 +323,32 @@ struct JobSubmitInput {
 
 fn tool_job_submit(ctx: &AppContext, args: Value) -> Result<Value> {
     let input: JobSubmitInput = serde_json::from_value(args)?;
-    let hook_alias = input.hook_alias.clone();
+    let explicit_hook_alias = input.hook_alias.clone();
+    let effective_thread_id = input.thread_id.clone().or_else(current_thread_id_from_env);
+    if let Some(tid) = &effective_thread_id {
+        validate_thread_id(tid)?;
+    }
     let watch_mode_raw = input.watch_mode.clone();
     let watch_label = input.watch_label.clone();
     let log_tail_lines = input.log_tail_lines;
     let dry_run = input.dry_run;
     let specs = resolve_submit_specs(input)?;
 
-    let watch_mode = match watch_mode_raw.as_deref() {
-        Some(m) => WatchMode::parse(m)?,
-        None => WatchMode::AllOrFail,
-    };
+    let (hook_alias, watch_mode) = resolve_submit_watch(
+        ctx,
+        explicit_hook_alias,
+        watch_mode_raw.as_deref(),
+        effective_thread_id.is_some(),
+    )?;
 
-    // Validate hook alias before submitting any tasks.
+    // Validate hook alias and router self-routing guard before submitting any tasks.
     if let Some(alias) = &hook_alias {
+        if let Some(tid) = &effective_thread_id
+            && ctx.config.effective_router_thread_id().as_deref() == Some(tid.as_str())
+        {
+            bail!("refusing to target router_thread_id '{tid}' for completion notifications");
+        }
+        validate_alias(alias)?;
         let store = ctx.open_store()?;
         let hooks = store.list_hooks()?;
         match hooks.iter().find(|h| h.alias == *alias) {
@@ -352,6 +374,7 @@ fn tool_job_submit(ctx: &AppContext, args: Value) -> Result<Value> {
             "dry_run": true,
             "planned_jobs": planned,
             "hook_alias": hook_alias,
+            "thread_id": effective_thread_id,
             "watch_mode": hook_alias.as_ref().map(|_| watch_mode.as_str()),
         }));
     }
@@ -376,6 +399,7 @@ fn tool_job_submit(ctx: &AppContext, args: Value) -> Result<Value> {
                 task_ids: &task_ids,
                 mode: watch_mode,
                 label,
+                thread_id: effective_thread_id,
                 log_tail_lines: lines,
             },
         )
@@ -394,6 +418,32 @@ fn tool_job_submit(ctx: &AppContext, args: Value) -> Result<Value> {
         "jobs": submitted,
         "watch": watch,
     }))
+}
+
+fn resolve_submit_watch(
+    ctx: &AppContext,
+    explicit_hook_alias: Option<String>,
+    watch_mode_raw: Option<&str>,
+    has_thread_id: bool,
+) -> Result<(Option<String>, WatchMode)> {
+    if watch_mode_raw.is_some_and(|m| m.trim().eq_ignore_ascii_case("none")) {
+        if explicit_hook_alias.is_some() {
+            bail!("cannot set `hook_alias` when `watch_mode` is 'none'");
+        }
+        return Ok((None, WatchMode::AllOrFail));
+    }
+    let mode = match watch_mode_raw {
+        Some(m) => WatchMode::parse(m)?,
+        None => WatchMode::AllOrFail,
+    };
+    let hook_alias = explicit_hook_alias.or_else(|| {
+        if has_thread_id {
+            ctx.config.effective_default_hook()
+        } else {
+            None
+        }
+    });
+    Ok((hook_alias, mode))
 }
 
 fn resolve_submit_specs(input: JobSubmitInput) -> Result<Vec<JobSpecInput>> {
@@ -533,6 +583,8 @@ struct JobWatchInput {
     #[serde(default)]
     hook_alias: Option<String>,
     #[serde(default)]
+    thread_id: Option<String>,
+    #[serde(default)]
     mode: Option<String>,
     #[serde(default)]
     label: Option<String>,
@@ -550,9 +602,30 @@ fn tool_job_watch(ctx: &AppContext, args: Value) -> Result<Value> {
 
     match input.action.as_str() {
         "add" => {
-            let alias = input
-                .hook_alias
-                .ok_or_else(|| anyhow::anyhow!("`hook_alias` is required for action='add'"))?;
+            let thread_id = input.thread_id.or_else(current_thread_id_from_env);
+            if let Some(tid) = &thread_id {
+                validate_thread_id(tid)?;
+                if ctx.config.effective_router_thread_id().as_deref() == Some(tid.as_str()) {
+                    bail!(
+                        "refusing to target router_thread_id '{tid}' for completion notifications"
+                    );
+                }
+            }
+            let alias = if let Some(explicit) = input.hook_alias {
+                explicit
+            } else if let Some(default_h) = ctx.config.effective_default_hook() {
+                if thread_id.is_none() {
+                    bail!(
+                        "`thread_id` (or T3CODE_THREAD_ID) is required when using `default_hook` '{default_h}'; pass `hook_alias` explicitly for direct webhooks"
+                    );
+                }
+                default_h
+            } else {
+                bail!(
+                    "`hook_alias` is required for action='add' (or configure `default_hook` in config.toml)"
+                );
+            };
+            validate_alias(&alias)?;
             let mode = match input.mode.as_deref() {
                 Some(m) => WatchMode::parse(m)?,
                 None => WatchMode::AllOrFail,
@@ -567,6 +640,7 @@ fn tool_job_watch(ctx: &AppContext, args: Value) -> Result<Value> {
                     task_ids: &input.task_ids,
                     mode,
                     label: input.label,
+                    thread_id,
                     log_tail_lines: lines,
                 },
             )?;
@@ -807,8 +881,9 @@ fn tool_def_submit() -> Value {
                 "allow_gpu": { "type": "boolean" },
                 "no_gpu_lock": { "type": "boolean" },
                 "env": { "type": "object", "additionalProperties": { "type": "string" } },
-                "hook_alias": { "type": "string", "description": "If set, registers one watcher covering all submitted task IDs." },
-                "watch_mode": { "type": "string", "enum": ["all-or-fail", "all", "each"] },
+                "hook_alias": { "type": "string", "description": "Optional webhook hook alias (defaults to config `default_hook` when inside a T3 thread or when `thread_id` is set)." },
+                "thread_id": { "type": "string", "description": "Target T3 thread ID to wake on completion (auto-detected from T3CODE_THREAD_ID when omitted)." },
+                "watch_mode": { "type": "string", "enum": ["all-or-fail", "all", "each", "none"], "description": "Completion watcher mode (default: all-or-fail; set 'none' to disable automatic default_hook watching)." },
                 "watch_label": { "type": "string" },
                 "log_tail_lines": { "type": "integer", "minimum": 0, "maximum": 30 },
                 "dry_run": { "type": "boolean" }
@@ -849,7 +924,8 @@ fn tool_def_watch() -> Value {
             "properties": {
                 "action": { "type": "string", "enum": ["add", "list", "cancel", "retry"] },
                 "task_ids": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
-                "hook_alias": { "type": "string" },
+                "hook_alias": { "type": "string", "description": "Webhook hook alias (defaults to config `default_hook` if omitted)." },
+                "thread_id": { "type": "string", "description": "Target T3 thread ID (auto-detected from T3CODE_THREAD_ID when omitted)." },
                 "mode": { "type": "string", "enum": ["all-or-fail", "all", "each"] },
                 "label": { "type": "string" },
                 "log_tail_lines": { "type": "integer", "minimum": 0, "maximum": 30 },

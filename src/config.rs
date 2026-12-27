@@ -35,6 +35,10 @@ pub struct Config {
     #[serde(default = "default_group_name")]
     pub default_group: String,
     #[serde(default)]
+    pub default_hook: Option<String>,
+    #[serde(default)]
+    pub router_thread_id: Option<String>,
+    #[serde(default)]
     pub pueue_bin: Option<String>,
     #[serde(default)]
     pub gpu_lock_path: Option<PathBuf>,
@@ -92,6 +96,8 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             default_group: default_group_name(),
+            default_hook: None,
+            router_thread_id: None,
             pueue_bin: None,
             gpu_lock_path: None,
             groups: default_groups(),
@@ -207,6 +213,12 @@ impl Config {
                 self.default_group
             );
         }
+        if let Some(hook) = &self.default_hook {
+            crate::security::validate_alias(hook)?;
+        }
+        if let Some(tid) = &self.router_thread_id {
+            crate::security::validate_thread_id(tid)?;
+        }
         for (name, group) in &self.groups {
             validate_group_name(name)?;
             if group.parallel == 0 {
@@ -229,6 +241,45 @@ impl Config {
             }
         }
         Ok(())
+    }
+
+    /// Returns the effective default hook alias (`T3_JOB_DEFAULT_HOOK` > `config.default_hook`).
+    ///
+    /// Setting `T3_JOB_DEFAULT_HOOK=none` or `T3_JOB_DEFAULT_HOOK=""` explicitly disables
+    /// `config.default_hook` for the current invocation.
+    #[must_use]
+    pub fn effective_default_hook(&self) -> Option<String> {
+        if let Ok(raw) = std::env::var("T3_JOB_DEFAULT_HOOK") {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case("none")
+                || trimmed.eq_ignore_ascii_case("off")
+            {
+                return None;
+            }
+            return Some(trimmed.to_string());
+        }
+        self.default_hook
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    }
+
+    /// Returns the optional router thread ID deny-listed from self-routing.
+    #[must_use]
+    pub fn effective_router_thread_id(&self) -> Option<String> {
+        if let Ok(raw) = std::env::var("T3_JOB_ROUTER_THREAD_ID") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+        self.router_thread_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
     }
 
     #[must_use]
@@ -331,6 +382,15 @@ pub fn reject_control_chars(field: &str, val: &str) -> Result<()> {
         bail!("{field} must not contain control characters");
     }
     Ok(())
+}
+
+/// Reads the active T3 Code thread ID from `T3CODE_THREAD_ID`, if set and non-empty.
+#[must_use]
+pub fn current_thread_id_from_env() -> Option<String> {
+    std::env::var("T3CODE_THREAD_ID")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
 }
 
 /// Parses and validates a `KEY=VALUE` environment variable assignment.

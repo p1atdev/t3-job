@@ -2,6 +2,8 @@
 # If this file does not exist, t3-job uses the defaults below.
 
 default_group = "cpu-light"
+# default_hook = "router" # auto-attach completion watcher when T3CODE_THREAD_ID is set (override/disable: T3_JOB_DEFAULT_HOOK=none)
+# router_thread_id = "mcp:launch:..." # optional deny-list preventing accidental self-routing to the router thread
 # pueue_bin = "pueue"
 # gpu_lock_path = "/run/user/1000/t3-job-gpu.lock" # override with T3_JOB_GPU_LOCK
 

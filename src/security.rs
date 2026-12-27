@@ -5,7 +5,7 @@ use anyhow::{Result, bail};
 use base64::Engine;
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use url::{Host, Url};
 
 type HmacSha256 = Hmac<Sha256>;
@@ -253,6 +253,36 @@ pub fn sign_payload(
         SignatureEncoding::Base64 => base64::engine::general_purpose::STANDARD.encode(bytes),
     };
     Ok(format!("{prefix}{encoded}"))
+}
+
+/// Validates a T3 Code thread ID (non-empty, 1..=1024 bytes, no whitespace or control characters).
+///
+/// # Errors
+///
+/// Returns an error if `thread_id` is empty, exceeds 1024 bytes, or contains whitespace or control characters.
+pub fn validate_thread_id(thread_id: &str) -> Result<()> {
+    if thread_id.is_empty() || thread_id.len() > 1024 {
+        bail!("thread_id must be 1..=1024 bytes");
+    }
+    if thread_id
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace())
+    {
+        bail!("thread_id must not contain whitespace or control characters");
+    }
+    Ok(())
+}
+
+/// Constant-time equality comparison for bearer tokens / secrets without length leakage.
+#[must_use]
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let ha = Sha256::digest(a);
+    let hb = Sha256::digest(b);
+    let mut diff = 0u8;
+    for (&x, &y) in ha.iter().zip(hb.iter()) {
+        diff |= std::hint::black_box(x ^ y);
+    }
+    std::hint::black_box(diff) == 0 && a.len() == b.len()
 }
 
 /// Generates a cryptographically random hex ID with the given prefix.
