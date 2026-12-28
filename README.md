@@ -1,76 +1,98 @@
 # `t3-job`
 
-Project-agnostic Rust (`edition = "2024"`) job manager wrapping [`pueue`](https://github.com/Nukesor/pueue) with **T3 Code Webhook auto-resume** and a built-in **MCP stdio server** (`t3-job mcp`).
+Project-agnostic Rust (`edition = "2024"`, MSRV `1.88`) job manager wrapping [`pueue`](https://github.com/Nukesor/pueue) with **T3 Code auto-resume**, an **MCP stdio server** (`t3-job mcp`), and a built-in **deterministic LLM-free router** (`t3-job router`).
 
-Designed so an AI agent can enqueue heavy workloads (GPU training, large evaluations, backtests, batch builds), **end its turn cleanly**, and be **automatically woken up in the exact same T3 Code thread** the moment all jobs succeed or any job fails fast.
+Designed so AI agents in T3 Code can enqueue heavy workloads (GPU training, large evaluations, backtests, batch builds), **end their turn cleanly with zero polling**, and be **automatically woken up in the exact same thread** the moment all jobs succeed or any job fails fast.
+
+### Highlights
+- **Zero-polling auto-resume**: End the agent turn immediately after `job_submit`; `t3-job` wakes the originating thread on completion or fail-fast with structured task status and failure `log_tail`.
+- **Two auto-resume modes**: One-time shared **Deterministic Router** (`default_hook = "router"`, works without T3 Connect, zero per-thread setup, zero LLM tokens) or **Direct Per-Thread Webhooks**.
+- **Shared resource isolation**: Exclusive `flock` GPU locking on GPU groups and automatic `CUDA_VISIBLE_DEVICES=""` hiding on CPU groups.
+- **CLI + MCP parity**: 6 MCP tools (`job_submit`, `job_bind_hook`, `job_watch`, `job_status`, `job_log`, `job_cancel`) share the exact same core, validation, and SQLite state as the CLI.
+- **Hardened by default**: `0700`/`0600` `O_NOFOLLOW` state files, secret redaction everywhere, fail-closed URL/proxy policy, and Bearer-authenticated loopback-only router with atomic at-most-once dispatch.
+
+### Auto-Resume Modes at a Glance
+
+| Mode | Requires T3 Connect? | Per-thread setup | LLM tokens / cost | Best for |
+|---|---|---|---|---|
+| **Deterministic Router (`default_hook = "router"`)** *(Recommended)* | No (uses T3 loopback webhook) | **None** (auto-uses `T3CODE_THREAD_ID`) | **0** (deterministic Rust server) | Daily multi-thread workflows |
+| **Direct Per-Thread Webhook** | Yes (to return `webhookUrl` from `schedule_task`) | Once per thread (`schedule_task` + `job_bind_hook`) | **0** | Environments using T3 Connect directly without a router thread |
 
 ---
 
 ## Architecture
 
+### Recommended Flow: Zero-Setup Deterministic Router (`default_hook = "router"`)
+
 ```text
-T3 Code Thread (Agent)
-  │  1. schedule_task(type:"webhook", bindToCurrentThread:true) -> webhookUrl (+ optional secret)
-  │  2. MCP `job_bind_hook` (or `t3-job hook set thread-<id> --json-stdin`) -> ~/.local/state/t3-job/state.sqlite3 (0600, WAL)
-  │  3. MCP `job_submit` (or `t3-job submit ... --watch-hook thread-<id>`) -> enqueues via `pueue add` & registers watcher
-  │  4. Agent ends turn (zero polling!)
+Originating T3 Code Thread (Agent)
+  │  1. MCP `job_submit` (or `t3-job submit`) -> enqueues via `pueue add`
+  │     Auto-records `T3CODE_THREAD_ID` & registers `router` watcher in SQLite (0600, WAL)
+  │  2. Agent ends turn immediately (zero polling / zero `sleep`!)
   ▼
 pueued (systemd --user)
-  │  runs job with:
-  │   - GPU groups: `flock -o -- <gpu_lock> /bin/sh -c 'case "$1" in ""|-*) ... exit 127 ;; *) exec "$@" ;; esac' sh <argv...>`
-  │   - CPU groups: `export CUDA_VISIBLE_DEVICES=''; set -- <argv...>; case "$1" in ''|-*) ... exit 127 ;; *) exec "$@" ;; esac`
-  │  on task finish -> invokes `t3-job callback {{ id }} {{ exit_code }}`
+  │  Runs job with group guards:
+  │   - GPU groups: exclusive `flock -o` lock + POSIX `-` argv guard
+  │   - CPU groups: `CUDA_VISIBLE_DEVICES=""` + POSIX `-` argv guard
+  │  On task exit -> invokes `t3-job callback {{ id }} {{ exit_code }}`
   ▼
 t3-job callback
   │  1. Reads structured task metadata from `pueue status --json`
-  │  2. Records `Done` history to SQLite + `history.jsonl` (0600, O_NOFOLLOW)
+  │  2. Appends `Done` record to SQLite + `history.jsonl` (0600, O_NOFOLLOW)
   │  3. Evaluates active watchers atomically (`BEGIN IMMEDIATE`: `active -> dispatching -> delivered | delivery_failed`)
-  │  4. Attaches unique `dispatch_id`, capped failure `log_tail` (<=30 lines, <=8 KiB), & HMAC-SHA256 signature
-  │  5. POSTs JSON to T3 Code webhook (no redirects, loopback bypasses HTTP_PROXY, retries on transient errors)
+  │  4. Persists `dispatch_id`, capped failure `log_tail` (<=30 lines, <=8 KiB), & POSTs loopback webhook to T3 Code
   ▼
-T3 Code Thread automatically wakes up with structured results!
+Pinned Router Thread in T3 Code (OpenCode -> `t3-job router` on 127.0.0.1:18789)
+  │  1. T3 triggers webhook prompt `dispatch_id={{body.dispatch_id}}`
+  │  2. `t3-job router` validates Bearer token + `dispatch_id` in SQLite (atomic at-most-once claim)
+  │  3. Deterministically emits allowlisted `t3_thread_send(threadId=<originating>, mode="auto")` (no LLM inference)
+  ▼
+Originating T3 Code Thread automatically wakes up with structured `[t3-job]` results!
 ```
 
-### Security Model
-- **State permissions**: `~/.local/state/t3-job/` is `0700`; `state.sqlite3` (`-wal`/`-shm`/`-journal` sidecars checked) and `history.jsonl` are `0600` opened with `O_NOFOLLOW` + regular-file verification (symlinks and FIFOs are rejected). Arbitrary `T3_JOB_HISTORY_FILE` parent directories are never `chmod`ed.
-- **No secrets in `ps`**: CLI `hook set` rejects URL/secret arguments and only reads from `--url-stdin`, `--json-stdin`, or `--secret-file` (`O_NOFOLLOW`, `0600`-only, non-empty).
-- **Fail-closed URL & proxy policy**: Only `https://...` and loopback `http://127.0.0.1:...`, `http://localhost:...`, `http://[::1]:...` are permitted. Loopback requests unconditionally bypass `HTTP_PROXY`/`HTTPS_PROXY`. Non-loopback plaintext `http://`, embedded credentials, reserved signature headers, and HTTP redirects (`3xx`) are rejected.
-- **Redaction everywhere**: `hook list`, CLI/MCP responses, error messages, and SQLite dispatch logs mask URL paths/queries (`https://host/<redacted>`) and never emit secrets.
-- **Shell safety**: Leading `-` executable names (`-c`, `-a`, `-l`) are rejected at submit time and guarded in POSIX `case` blocks (compatible with both `dash` and `bash`).
+> **Direct Per-Thread Webhook mode** skips the pinned router thread: `t3-job callback` POSTs directly (with optional HMAC-SHA256 signature) to a thread-bound webhook registered via `job_bind_hook` / `t3-job hook set`.
 
 ---
 
-## Installation
+## Prerequisites & Installation
+
+### Prerequisites
+- **Rust toolchain**: `rustc` / `cargo` `>= 1.88` (`edition = "2024"`)
+- **`pueue` & `pueued`**: Local task queue daemon
+- **`flock`** (`util-linux`): Required for GPU-locked groups (`gpu_lock = true`)
+- **Linux (`systemd --user`)**: Recommended for running `pueued` and `t3-job router` as user services
+
+### Build & Install
 
 ```bash
 # Build and install single binary to ~/.local/bin/t3-job
 cargo install --path . --root ~/.local --force
-# or: cargo build --release && install -m 0755 target/release/t3-job ~/.local/bin/t3-job
+# or: cargo build --release --locked && install -m 0755 target/release/t3-job ~/.local/bin/t3-job
 ```
 
-### Configure `t3-job` (optional)
+### Configure `t3-job` (Optional)
 
 ```bash
 install -d -m 0700 ~/.config/t3-job ~/.local/state/t3-job
 install -m 0600 ops/config.toml.example ~/.config/t3-job/config.toml
 ```
 
-If `~/.config/t3-job/config.toml` is absent, safe defaults (`gpu:1`, `cpu-heavy:1`, `cpu-light:2`, `default:1`) are used automatically.
+If `~/.config/t3-job/config.toml` is absent, safe defaults (`gpu:1`, `cpu-heavy:1`, `cpu-light:2`, `default:1`, `default_group = "cpu-light"`) are used automatically.
 
-> **GPU lock**: To customize the shared GPU lock file path, set `gpu_lock_path` in `~/.config/t3-job/config.toml` (e.g. `"/run/user/1000/t3-job-gpu.lock"`) or pass `T3_JOB_GPU_LOCK`. Override precedence is `T3_JOB_GPU_LOCK` > `config.gpu_lock_path` > `${XDG_RUNTIME_DIR:-/run/user/<uid>}/t3-job-gpu.lock`.
+> **GPU lock precedence**: `T3_JOB_GPU_LOCK` > `config.gpu_lock_path` > `${XDG_RUNTIME_DIR:-/run/user/<uid>}/t3-job-gpu.lock`.
 
 ### Configure `pueued`
 
-Update `daemon.callback` in `~/.config/pueue/pueue.yml` (see [`ops/pueue.yml.example`](ops/pueue.yml.example) and [`ops/pueued.service.example`](ops/pueued.service.example)):
+Set `daemon.callback` in `~/.config/pueue/pueue.yml` (see [`ops/pueue.yml.example`](ops/pueue.yml.example) and [`ops/pueued.service.example`](ops/pueued.service.example)):
 
 ```yaml
 daemon:
   callback: "t3-job callback {{ id }} {{ exit_code }}"
 ```
 
-> **Note on running queues**: Reloading or restarting `pueued.service` kills currently running tasks. Only switch `pueue.yml` and restart `pueued` during an idle maintenance window (`t3-job status`).
+> **Note on running queues**: Reloading or restarting `pueued.service` kills currently running tasks. Only update `pueue.yml` and restart `pueued` when the queue is idle (`t3-job status`). Keep `UnsetEnvironment=T3CODE_THREAD_ID T3_JOB_DEFAULT_HOOK` in `pueued.service` so background jobs never inherit a stale thread ID.
 
-Initialize configured queue groups idempotently:
+Initialize queue groups idempotently:
 
 ```bash
 t3-job setup-groups
@@ -78,28 +100,29 @@ t3-job setup-groups
 
 ---
 
-## T3 Code Integration (MCP + Auto-Resume Flow)
+## T3 Code Integration
 
-### 1. Register `t3-job` as a T3 Code MCP server
+### Step 1: Register `t3-job` as a T3 Code MCP Server
 
 Register the stdio MCP server in T3 Code (via `t3_mcp_server_update` in a T3 thread, or T3 Settings):
 
-- **Command**: `/home/<user>/.local/bin/t3-job` (or `t3-job` if on `PATH`)
+- **Command**: `/home/<user>/.local/bin/t3-job` (or `t3-job` if `~/.local/bin` is on `PATH`)
 - **Args**: `["mcp"]`
 
-Exposed MCP tools (6 tools sharing the exact same core as the CLI):
-1. `job_bind_hook` — Register/update a T3 webhook URL (+ optional HMAC secret/header/prefix/encoding/TTL/overwrite) under a thread-specific alias.
-2. `job_submit` — Enqueue 1 or more commands (`command` or `jobs[]`) with optional `hook_alias` + `watch_mode` for one-shot submit + watch.
-3. `job_watch` — `add` / `list` / `cancel` / `retry` completion join watchers (with `delivery_status` visibility).
-4. `job_status` — Structured queue groups + tasks (+ optional `active_watchers`).
-5. `job_log` — Trailing task log with line (`1..=500`) and byte (`64..=65536`) caps.
-6. `job_cancel` — Kill task(s) and/or cancel a watcher or remove a hook alias.
+| MCP Tool | Purpose |
+|---|---|
+| `job_submit` | Enqueue 1 or more commands (`command` or `jobs[]`); auto-attaches `default_hook` watcher unless `watch_mode: "none"` |
+| `job_watch` | `add` / `list` / `cancel` / `retry` completion join watchers (including `delivery_status` visibility) |
+| `job_status` | Structured queue groups, tasks, and optional `active_watchers` |
+| `job_log` | Trailing task log with line (`1..=500`) and byte (`64..=65536`) caps |
+| `job_cancel` | Kill task(s), cancel a watcher, or remove a hook alias |
+| `job_bind_hook` | Register/update a webhook URL (+ optional HMAC secret/header/prefix/encoding/TTL/overwrite) under an alias |
 
-### 2. Zero-Setup Auto-Resume via Deterministic LLM-Free Router (`t3-job router`) — Recommended when T3 Connect is OFF
+### Step 2A (Recommended): Zero-Setup Auto-Resume via `t3-job router`
 
-Instead of creating and cleaning up a webhook in every thread (which also requires T3 Connect to return `webhookUrl` from `schedule_task`), you can wire **one** shared loopback webhook to `t3-job`'s built-in deterministic OpenAI-compatible router (`t3-job router`, zero LLM inference/tokens, strict SQLite `dispatch_id` verification, allowlisted `t3_thread_send` only):
+Wire **one** shared loopback webhook to `t3-job`'s built-in deterministic OpenAI-compatible router so every T3 thread gets automatic resume without per-thread webhook setup or T3 Connect:
 
-1. **Generate a `0600` router Bearer key and run `t3-job router` on loopback (`systemd --user`)**:
+1. **Generate a `0600` Bearer key and start `t3-job-router.service` (`systemd --user`)**:
    ```bash
    install -d -m 0700 ~/.config/t3-job
    umask 077 && openssl rand -hex 32 > ~/.config/t3-job/router.key
@@ -108,29 +131,60 @@ Instead of creating and cleaning up a webhook in every thread (which also requir
    systemctl --user enable --now t3-job-router.service
    curl -sS http://127.0.0.1:18789/health
    ```
-   (Note: `t3-job router` requires `--api-key-file` or `T3_JOB_ROUTER_API_KEY` by default unless `--allow-unauthenticated` is explicitly passed. Keep `UnsetEnvironment=T3CODE_THREAD_ID` in daemon units so shared daemons never inherit a stale thread ID.)
-2. **Add an OpenCode custom OpenAI-compatible provider** pointing to `http://127.0.0.1:18789/v1` with model `t3-job-router` and the `apiKey` from `~/.config/t3-job/router.key`.
-3. **Create one pinned router thread in T3 Code** (`full-access`, model = `t3-job-router`) with one Webhook Scheduled Task (`bindToCurrentThread: true`, `freshSession: true`, `dedupe.replayKey: "{{body.dispatch_id}}"`, prompt: `dispatch_id={{body.dispatch_id}}`), copy its loopback URL from T3 Settings, and register it once:
-   ```bash
-   printf '%s\n' 'http://127.0.0.1:<port>/...' | t3-job hook set router --url-stdin --ttl-days 0
+   (`t3-job router` requires `--api-key-file` or `T3_JOB_ROUTER_API_KEY` by default; pass `--allow-unauthenticated` only if you explicitly want unauthenticated loopback access. Keep `UnsetEnvironment=T3CODE_THREAD_ID` in the service unit.)
+
+2. **Add an OpenCode custom OpenAI-compatible provider** in `~/.config/opencode/opencode.jsonc` (`chmod 600 ~/.config/opencode/opencode.jsonc` since it stores `apiKey`):
+   ```jsonc
+   {
+     "$schema": "https://opencode.ai/config.json",
+     "providers": {
+       "t3-job-router": {
+         "name": "t3-job Router",
+         "package": "@opencode/ai/providers/openai-compatible",
+         "settings": {
+           "baseURL": "http://127.0.0.1:18789/v1",
+           "apiKey": "<contents of ~/.config/t3-job/router.key>"
+         },
+         "models": {
+           "t3-job-router": {}
+         }
+       }
+     }
+   }
    ```
-4. **Enable `default_hook = "router"` (and optionally `router_thread_id = "<router-thread-id>"`) in `~/.config/t3-job/config.toml`**.
-   From then on, any T3 thread simply calls `job_submit` and ends its turn: `t3-job` automatically records `T3CODE_THREAD_ID`, attaches the `router` watcher (pass `watch_mode: "none"` or `T3_JOB_DEFAULT_HOOK=none` to opt out), and on completion/fail-fast the deterministic router forwards `t3_thread_send(mode: "auto")` directly back to the originating thread.
 
-### 3. Alternative: Per-Thread Direct Webhook Workflow (requires T3 Connect)
+3. **Create one pinned router thread in T3 Code**:
+   - Provider/model: OpenCode → `t3-job-router`, runtime mode: `full-access`.
+   - Attach one **Webhook Scheduled Task** to that thread:
+     - `bindToCurrentThread: true`, `freshSession: true`
+     - `dedupe.replayKey: "{{body.dispatch_id}}"`
+     - `prompt: "dispatch_id={{body.dispatch_id}}"` (T3 Code's `<webhook-data-...>` wrapping is parsed automatically)
+   - Copy the loopback webhook URL from T3 Settings and register it once under the `router` alias:
+     ```bash
+     printf '%s\n' 'http://127.0.0.1:<port>/...' | t3-job hook set router --url-stdin --ttl-days 0
+     ```
 
-1. **Once per thread**, call T3 Code's `schedule_task`:
-   - `webhookUrl` is returned **at creation time only** when T3 Connect and run permission are enabled (otherwise retrieve it in T3 Settings).
-   - Configure `dedupe.replayKey: "{{body.dispatch_id}}"` so every distinct dispatch (including multiple task notifications in `each` mode) is preserved while true network retries are deduplicated.
+4. **Enable `default_hook` and self-routing protection in `~/.config/t3-job/config.toml`**:
+   ```toml
+   default_hook = "router"
+   router_thread_id = "<pinned-router-thread-id>"
+   ```
+   (`router_thread_id` prevents accidental self-routing if anything ever runs inside the router thread; you can also pass `--router-thread-id` to `t3-job router`.)
+
+`t3-job router` works across all T3 Code / OpenCode tool schemas: direct `t3_thread_send`, deferred `tool_call` / `tool_search`, and OpenCode Code Mode `execute` (both JSON and SSE streaming responses).
+
+### Step 2B (Alternative): Direct Per-Thread Webhook (Requires T3 Connect)
+
+If you use T3 Connect and prefer direct thread-local webhooks without a router thread:
+
+1. **Once per thread**, call T3 Code's `schedule_task` (`webhookUrl` is returned at creation time only when T3 Connect and run permission are enabled):
    ```json
    {
      "title": "t3-job completion callback",
      "bindToCurrentThread": true,
      "schedule": {
        "type": "webhook",
-       "dedupe": {
-         "replayKey": "{{body.dispatch_id}}"
-       },
+       "dedupe": { "replayKey": "{{body.dispatch_id}}" },
        "signature": {
          "header": "X-T3-Job-Signature",
          "encoding": "hex",
@@ -138,10 +192,10 @@ Instead of creating and cleaning up a webhook in every thread (which also requir
          "secret": "<generated-random-secret>"
        }
      },
-     "prompt": "t3-job webhook received: inspect the payload, review failed log_tail or continue the next experiment stage."
+     "prompt": "t3-job webhook received: inspect the payload, review failed log_tail or continue the next stage."
    }
    ```
-2. **Bind the returned `webhookUrl`** under a **thread-specific alias** (e.g. `thread-<short-id>`) via MCP `job_bind_hook` so parallel threads never overwrite each other's webhook URL:
+2. **Bind the returned `webhookUrl`** under a thread-specific alias via MCP `job_bind_hook` (so parallel threads never overwrite each other; rebinding an alias with active watchers fails closed unless `overwrite: true`):
    ```json
    {
      "alias": "thread-74c4c7",
@@ -152,67 +206,161 @@ Instead of creating and cleaning up a webhook in every thread (which also requir
      "ttl_days": 14
    }
    ```
-   (If an alias already has active/pending watchers bound to a different URL, `job_bind_hook` / `hook set` fails closed unless `overwrite: true` / `--overwrite` is explicitly passed.)
-3. **Submit a batch & watch in one call** via MCP `job_submit`:
-   ```json
-   {
-     "jobs": [
-       { "group": "gpu", "label": "fold-0", "cwd": "/path/to/project", "command": ["uv", "run", "python", "train.py", "--fold", "0"] },
-       { "group": "gpu", "label": "fold-1", "cwd": "/path/to/project", "command": ["uv", "run", "python", "train.py", "--fold", "1"] }
-     ],
-     "hook_alias": "thread-74c4c7",
-     "watch_mode": "all-or-fail",
-     "watch_label": "cv-run-01"
-   }
-   ```
-4. **End the agent turn**. No polling loop or `sleep` needed!
-   - Watcher states progress: `active` → `dispatching` → `delivered` (or `delivery_failed` if the webhook endpoint was unreachable after retries, recoverable with `t3-job watch retry` or MCP `job_watch(action: "retry")`).
-   - Every webhook POST carries `body.dispatch_id` and header `X-T3-Job-Dispatch-Id`.
-   - If all tasks succeed → webhook fires once (`event: "job.watch.succeeded"`).
-   - If any task fails (`Failed` / `FailedToSpawn` / `Killed` / `DependencyFailed`) → webhook fires immediately (`event: "job.watch.failed"`) with the failing task's last `<=30` lines (`<=8 KiB`) in `log_tail`.
-   - If tasks already finished before `watch add` completed → immediate race-free dispatch occurs inside `add_watch_and_evaluate`.
+3. **Pass `hook_alias: "thread-74c4c7"`** to `job_submit` (or `--watch-hook thread-74c4c7` on CLI) and end the turn.
+
+---
+
+## Agent Day-to-Day Usage (Zero-Polling Workflow)
+
+Once `default_hook = "router"` is enabled, an agent in any T3 thread needs **zero setup**:
+
+### 1. Submit one or more jobs and end the turn
+
+```json
+{
+  "jobs": [
+    { "group": "gpu", "label": "fold-0", "cwd": "/path/to/project", "command": ["uv", "run", "python", "train.py", "--fold", "0"] },
+    { "group": "gpu", "label": "fold-1", "cwd": "/path/to/project", "command": ["uv", "run", "python", "train.py", "--fold", "1"] }
+  ],
+  "watch_mode": "all-or-fail",
+  "watch_label": "cv-run-01"
+}
+```
+
+`t3-job` records `T3CODE_THREAD_ID`, attaches the `router` watcher, and immediately returns task IDs + `watch_id`. The agent simply ends its turn — **no `schedule` timer, no `sleep`, no polling**.
+
+### 2. Multi-stage dependent pipelines (single combined wake-up)
+
+When chaining jobs via `after` / `--after` across separate calls, opt out of per-job watchers on intermediate submits and attach **one** combined barrier at the end:
+
+```bash
+id1=$(t3-job submit -g gpu -l train-1 --watch-mode none -- uv run python train.py)
+id2=$(t3-job submit -g cpu-heavy -l eval-1 --after "$id1" --watch-mode none -- uv run python eval.py)
+t3-job watch add --tasks "$id1,$id2" --mode all-or-fail --label "train+eval" --json
+```
+
+### Watcher Modes & Semantics
+
+| Mode | Behavior |
+|---|---|
+| `all-or-fail` *(default)* | Fires once with `job.watch.succeeded` when **all** tasks succeed, or immediately with `job.watch.failed` (plus failing `log_tail` `<=30` lines / `<=8 KiB`) on the **first** failure (`Failed` / `FailedToSpawn` / `Killed` / `DependencyFailed`) |
+| `all` | Waits until every task reaches a terminal state, then fires once |
+| `each` | Fires on every individual task completion (each dispatch gets a unique `dispatch_id`) |
+| `none` | Submit only; opts out of `default_hook` (can also disable globally per shell via `T3_JOB_DEFAULT_HOOK=none`) |
+
+- **Race-free**: If tasks already finished before `watch add` completes, `add_watch_and_evaluate` dispatches immediately.
+- **State transitions**: `active` → `dispatching` → `delivered` (or `delivery_failed` if unreachable after retries; recoverable via `t3-job watch retry` or MCP `job_watch(action: "retry")`).
+- **Headers & deduplication**: Every webhook POST carries `body.dispatch_id` and header `X-T3-Job-Dispatch-Id`.
 
 ---
 
 ## CLI Quick Reference
 
 ```bash
-# Submit jobs (both with `--` and trailing command syntax supported).
-# When `default_hook` is enabled inside a T3 thread, pass `--watch-mode none` on individual submits
-# if you plan to attach a single combined join barrier via `t3-job watch add` afterwards.
-id1=$(t3-job submit -g gpu -l train-1 --watch-mode none -- uv run python train.py)
-id2=$(t3-job submit -g cpu-heavy -l eval-1 --after "$id1" --watch-mode none -- uv run python eval.py)
+# Submit a single job (with `default_hook = "router"` in a T3 thread, watcher is auto-attached)
+t3-job submit -g gpu -l quick-train --json -- uv run python train.py
 
-# Register a thread-specific hook safely via stdin (never pass URL/secret as CLI args)
+# Submit without watcher (opt out of `default_hook`)
+t3-job submit -g cpu-light -l one-off --watch-mode none -- echo hello
+
+# Submit with explicit hook & mode
+t3-job submit -g gpu -l quick-train --watch-hook thread-74c4c7 --watch-mode all-or-fail -- python train.py
+
+# Manage hooks safely via stdin/file (never pass URL or secret as CLI args)
 printf '%s\n' '{"webhook_url":"https://...","secret":"...","ttl_days":14}' \
   | t3-job hook set thread-74c4c7 --json-stdin
-
-# Or URL from stdin + secret from 0600 file
 printf '%s\n' 'http://127.0.0.1:8787/hook' \
   | t3-job hook set local --url-stdin --secret-file ~/.config/t3-job/local.secret
-
-# Inspect / prune hooks (tokens and secrets are always masked)
 t3-job hook list
 t3-job hook prune
 t3-job hook rm thread-74c4c7
 
-# Register / inspect / retry / cancel join barriers (modes: all-or-fail | all | each)
-t3-job watch add --tasks "$id1,$id2" --hook thread-74c4c7 --mode all-or-fail --label "train+eval"
+# Manage watchers
+t3-job watch add --tasks 12,13 --mode all-or-fail --label "train+eval" --json
 t3-job watch list
+t3-job watch list --all
 t3-job watch retry
 t3-job watch cancel w_...
 
-# Or submit + watch in one command
-t3-job submit -g gpu -l quick-train --watch-hook thread-74c4c7 --watch-mode all-or-fail -- python train.py
-
-# Standard queue operations
+# Queue operations (thin wrappers around pueue + local history)
 t3-job status
-t3-job log "$id1"
-t3-job follow "$id1"
-t3-job wait "$id1"
-t3-job kill "$id1"
+t3-job log 12
+t3-job follow 12
+t3-job wait 12
+t3-job kill 12
 t3-job pause --wait gpu
 t3-job start gpu
 t3-job clean
 t3-job history 20
+```
+
+---
+
+## Configuration, Environment Variables & Files
+
+### Environment Variables
+
+| Variable | Effect |
+|---|---|
+| `T3CODE_THREAD_ID` | Set automatically by T3 Code; recorded on watchers for router auto-resume |
+| `T3_JOB_CONFIG` | Override config path (default: `~/.config/t3-job/config.toml`) |
+| `T3_JOB_STATE_DIR` | Override state directory (default: `~/.local/state/t3-job`) |
+| `T3_JOB_DEFAULT_HOOK` | Override `default_hook` in `config.toml`; set to `none`, `off`, or empty to disable auto-watch |
+| `T3_JOB_ROUTER_THREAD_ID` | Override `router_thread_id` deny-list in `config.toml` |
+| `T3_JOB_ROUTER_API_KEY` | Bearer key for `t3-job router` (alternative to `--api-key-file`) |
+| `T3_JOB_GPU_LOCK` | Override shared GPU flock path (highest precedence over `config.gpu_lock_path`) |
+| `T3_JOB_HISTORY_FILE` | Override `history.jsonl` path (parent dir is never `chmod`ed) |
+| `T3_JOB_WEBHOOK_RETRY_MS` | Comma-separated retry backoff schedule in ms for webhook POSTs |
+| `PUEUE_BIN` | Override `pueue` binary path (takes precedence over `config.pueue_bin`) |
+
+### Files & Permissions
+
+| Path | Mode | Purpose |
+|---|---|---|
+| `~/.config/t3-job/config.toml` | `0600` | Queue groups, `default_hook`, `router_thread_id`, `default_env`, `profiles` |
+| `~/.config/t3-job/router.key` | `0600` | Bearer token for `t3-job router` (`O_NOFOLLOW`, regular file) |
+| `~/.local/state/t3-job/` | `0700` | State directory |
+| `~/.local/state/t3-job/state.sqlite3` | `0600` | Hooks, watchers, dispatches, and job history (WAL mode) |
+| `~/.local/state/t3-job/history.jsonl` | `0600` | Append-only JSONL completion log (`O_NOFOLLOW`) |
+| `${XDG_RUNTIME_DIR}/t3-job-gpu.lock` | — | Default exclusive `flock` file for GPU-locked groups |
+
+---
+
+## Security Model
+
+- **State & secret hygiene**: `~/.local/state/t3-job/` is `0700`; `state.sqlite3` (including `-wal`/`-shm`/`-journal` sidecars) and `history.jsonl` are `0600` opened with `O_NOFOLLOW` and regular-file checks (symlinks and FIFOs are rejected). CLI `hook set` rejects URL/secret positional arguments and only reads from `--url-stdin`, `--json-stdin`, or `--secret-file` (`0600`, `O_NOFOLLOW`, non-empty).
+- **Fail-closed webhook transport**: Only `https://...` and loopback `http://127.0.0.1:...`, `http://localhost:...`, `http://[::1]:...` are permitted. Loopback requests unconditionally bypass `HTTP_PROXY`/`HTTPS_PROXY`. Non-loopback plaintext `http://`, embedded credentials, reserved signature headers, and HTTP redirects (`3xx`) are rejected.
+- **Redaction everywhere**: `hook list`, CLI/MCP responses, error messages, and SQLite dispatch logs mask URL paths/queries (`https://host/<redacted>`) and never emit secrets.
+- **Router hardening (`t3-job router`)**:
+  - Loopback-only bind (`127.0.0.1` or `[::1]`).
+  - Mandatory Bearer authentication by default (SHA-256 constant-time comparison; `--allow-unauthenticated` requires explicit opt-in).
+  - DNS-rebinding & CSRF defenses: rejects any `Origin` header (`403`), rejects missing or non-loopback `Host` headers, and enforces `Content-Type: application/json` (`415`) on `POST /v1/chat/completions`.
+  - Deterministic SQLite `dispatch_id` verification with atomic at-most-once forwarding (`dispatches.router_forwarded_at`), cancelled-watcher rejection, `[t3-job] ` self-loop guard, `router_thread_id` deny-list, and strict tool allowlist (`t3_thread_send` only).
+- **Shell safety**: Leading `-` executable names (`-c`, `-a`, `-l`) are rejected at submit time and guarded in POSIX `case` blocks (compatible with both `dash` and `bash`).
+
+---
+
+## Operations & Troubleshooting
+
+- **Upgrading `t3-job` while T3 threads are running**:
+  - Restart the router service after installing a new binary: `systemctl --user restart t3-job-router.service`.
+  - Already-running T3 Code threads keep their existing `t3-job mcp` subprocess in memory until a new thread starts. If `config.toml` gained new fields after an upgrade, use the shell `t3-job` CLI inside those already-running threads (newly launched threads automatically spawn the updated MCP binary).
+- **Checking or retrying failed notifications**:
+  ```bash
+  t3-job watch list --all
+  t3-job watch retry
+  journalctl --user -u t3-job-router.service -n 50 --no-pager
+  ```
+- **Health check**: `curl -sS http://127.0.0.1:18789/health` should return `200 OK` (`{"model":"t3-job-router","service":"t3-job-router","status":"ok"}`).
+
+---
+
+## Development & Testing
+
+`Cargo.toml` enforces strict `rustc` + `clippy` lints (`deny` on `all`, `pedantic`, `nursery`, `cargo`, `unsafe_code`, `unwrap_used`, `expect_used`, `panic`, etc.):
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked
 ```
