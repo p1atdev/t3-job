@@ -2298,3 +2298,482 @@ fn r2_config_symlink_dangling_history_symlink_control_chars_and_unknown_fields()
     assert!(!bad_toml_res.status.success());
     assert!(String::from_utf8_lossy(&bad_toml_res.stderr).contains("parse TOML"));
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    clippy::cognitive_complexity,
+    reason = "end-to-end bounded output verification for CLI status, log, history, watch list, and multi-fail webhook budget"
+)]
+fn bounded_outputs_cli_status_log_history_watch_list_and_webhook_log_budget() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    let server = MockHttpServer::start();
+
+    let wrapped_cmd = "export CUDA_VISIBLE_DEVICES='' UV_CACHE_DIR='/tmp/uv'; set -- 'uv' 'run' 'python' 'train.py' '--fold' '0'; case \"$1\" in ''|-*) printf '%s\\n' 't3-job: refusing executable starting with -' >&2; exit 127 ;; *) exec \"$@\" ;; esac";
+    let mut tasks = BTreeMap::new();
+    let mut logs = BTreeMap::new();
+    let big_log = (1..=100)
+        .map(|i| format!("line-{i:03}: {}", "x".repeat(120)))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    for id in 1..=50_u64 {
+        let is_fail = id <= 12;
+        let status = if is_fail {
+            json!({"Done": {"start": "2026-12-28T00:00:00Z", "end": "2026-12-28T00:01:05Z", "result": {"Failed": 1}}})
+        } else {
+            json!({"Done": {"start": "2026-12-28T00:00:00Z", "end": "2026-12-28T00:00:12Z", "result": "Success"}})
+        };
+        tasks.insert(
+            id,
+            json!({
+                "id": id,
+                "group": "cpu-heavy",
+                "label": format!("job-{id}"),
+                "path": tmp.path(),
+                "original_command": wrapped_cmd,
+                "status": status
+            }),
+        );
+        if is_fail || id == 50 {
+            logs.insert(id, big_log.clone());
+        }
+    }
+    tasks.insert(
+        51,
+        json!({
+            "id": 51,
+            "group": "gpu",
+            "label": "live-train",
+            "path": tmp.path(),
+            "original_command": wrapped_cmd,
+            "status": "Running"
+        }),
+    );
+    logs.insert(51, big_log);
+
+    let mock = create_stateful_pueue(tmp.path(), &tasks, &logs);
+
+    // 1. CLI `t3-job status` defaults to bounded compact output with unwrapped commands and omission footer.
+    let st_out = run_cli(&state_dir, Some(&mock.bin_path), &["status"], None, &[]);
+    assert!(
+        st_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&st_out.stderr)
+    );
+    let st_text = String::from_utf8_lossy(&st_out.stdout);
+    assert!(st_text.contains("Showing 11 of 51 tasks (40 omitted"));
+    assert!(st_text.contains("uv run python train.py --fold 0"));
+    assert!(!st_text.contains("refusing executable starting with -"));
+    assert!(
+        st_text.len() < 4096,
+        "compact status should stay tiny: {}",
+        st_text.len()
+    );
+
+    // CLI `t3-job status --json --active` returns structured bounded JSON.
+    let st_json = run_cli(
+        &state_dir,
+        Some(&mock.bin_path),
+        &["status", "--active", "--json"],
+        None,
+        &[],
+    );
+    assert!(st_json.status.success());
+    let st_val: Value = serde_json::from_slice(&st_json.stdout).unwrap();
+    assert_eq!(st_val["summary"]["total"], 51);
+    assert_eq!(st_val["summary"]["active"], 1);
+    assert_eq!(st_val["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(st_val["tasks"][0]["id"], 51);
+
+    // 2. CLI `t3-job log` bounds output, unwraps command, caps group queries, and guards `--full` without ID.
+    let log_one = run_cli(
+        &state_dir,
+        Some(&mock.bin_path),
+        &["log", "51", "--lines", "10", "--max-bytes", "400"],
+        None,
+        &[],
+    );
+    assert!(log_one.status.success());
+    let log_one_text = String::from_utf8_lossy(&log_one.stdout);
+    assert!(log_one_text.contains("=== Task #51 [gpu] Running"));
+    assert!(log_one_text.contains("cmd: uv run python train.py --fold 0"));
+    assert!(!log_one_text.contains("refusing executable starting with -"));
+    assert!(log_one_text.contains("line-100:"));
+    assert!(log_one_text.len() < 1024);
+
+    let log_group = run_cli(
+        &state_dir,
+        Some(&mock.bin_path),
+        &["log", "-g", "cpu-heavy", "--limit", "2", "--json"],
+        None,
+        &[],
+    );
+    assert!(
+        log_group.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&log_group.stderr)
+    );
+    let log_group_val: Value = serde_json::from_slice(&log_group.stdout).unwrap();
+    assert_eq!(log_group_val["tasks"].as_array().unwrap().len(), 2);
+    assert_eq!(log_group_val["omitted_tasks"], 48);
+
+    let log_full_no_id = run_cli(
+        &state_dir,
+        Some(&mock.bin_path),
+        &["log", "--full"],
+        None,
+        &[],
+    );
+    assert!(!log_full_no_id.status.success());
+
+    // 3. CLI `t3-job history` unwraps wrapped commands by default and preserves them with --full-command.
+    let cb = run_cli(
+        &state_dir,
+        Some(&mock.bin_path),
+        &["callback", "50", "0"],
+        None,
+        &[],
+    );
+    assert!(cb.status.success());
+    let hist_compact = run_cli(
+        &state_dir,
+        Some(&mock.bin_path),
+        &["history", "5"],
+        None,
+        &[],
+    );
+    assert!(hist_compact.status.success());
+    let hist_compact_text = String::from_utf8_lossy(&hist_compact.stdout);
+    assert!(hist_compact_text.contains("uv run python train.py --fold 0"));
+    assert!(!hist_compact_text.contains("refusing executable starting with -"));
+
+    let hist_full = run_cli(
+        &state_dir,
+        Some(&mock.bin_path),
+        &["history", "5", "--full-command"],
+        None,
+        &[],
+    );
+    assert!(hist_full.status.success());
+    let hist_full_text = String::from_utf8_lossy(&hist_full.stdout);
+    assert!(hist_full_text.contains("refusing executable starting with -"));
+
+    // 4. Multi-fail batch webhook caps total log_tail bytes (<= 16 KiB) and attached log count (<= 8).
+    let bind = run_cli(
+        &state_dir,
+        Some(&mock.bin_path),
+        &["hook", "set", "batch", "--url-stdin"],
+        Some(&format!("{}/hook\n", server.base_url())),
+        &[],
+    );
+    assert!(bind.status.success());
+
+    let w_batch = run_cli(
+        &state_dir,
+        Some(&mock.bin_path),
+        &[
+            "watch",
+            "add",
+            "--tasks",
+            "1,2,3,4,5,6,7,8,9,10,11,12",
+            "--hook",
+            "batch",
+            "--mode",
+            "all",
+            "--log-tail-lines",
+            "30",
+        ],
+        None,
+        &[],
+    );
+    assert!(
+        w_batch.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&w_batch.stderr)
+    );
+    let reqs = server.received();
+    assert_eq!(reqs.len(), 1);
+    let payload: Value = serde_json::from_slice(&reqs[0].body).unwrap();
+    let payload_tasks = payload["tasks"].as_array().unwrap();
+    assert_eq!(payload_tasks.len(), 12);
+    let log_tails: Vec<&str> = payload_tasks
+        .iter()
+        .filter_map(|t| t.get("log_tail").and_then(Value::as_str))
+        .collect();
+    assert!(log_tails.len() <= 8, "attached logs should be capped at 8");
+    let total_log_bytes: usize = log_tails.iter().map(|s| s.len()).sum();
+    assert!(
+        total_log_bytes <= 16_384,
+        "total webhook log_tail bytes exceeded 16 KiB: {total_log_bytes}"
+    );
+
+    // 5. CLI `watch list --all --limit 1` bounds output while preserving JSON array compatibility.
+    for tid in ["48", "49"] {
+        assert!(
+            run_cli(
+                &state_dir,
+                Some(&mock.bin_path),
+                &["watch", "add", "--tasks", tid, "--hook", "batch"],
+                None,
+                &[],
+            )
+            .status
+            .success()
+        );
+    }
+    let wl_text = run_cli(
+        &state_dir,
+        Some(&mock.bin_path),
+        &["watch", "list", "--all", "--limit", "1"],
+        None,
+        &[],
+    );
+    assert!(wl_text.status.success());
+    assert!(String::from_utf8_lossy(&wl_text.stdout).contains("Showing 1 of 3 watchers"));
+
+    let wl_json = run_cli(
+        &state_dir,
+        Some(&mock.bin_path),
+        &["watch", "list", "--all", "--limit", "2", "--json"],
+        None,
+        &[],
+    );
+    assert!(wl_json.status.success());
+    let wl_arr: Vec<Value> = serde_json::from_slice(&wl_json.stdout).unwrap();
+    assert_eq!(wl_arr.len(), 2);
+
+    // 6. Review regression checks:
+    // - `status` rejects non-numeric positional args without --raw and rejects --raw flag conflicts
+    let bad_status_query = run_cli(
+        &state_dir,
+        Some(&mock.bin_path),
+        &["status", "--json", "status=running"],
+        None,
+        &[],
+    );
+    assert!(!bad_status_query.status.success());
+    let bad_status_raw_conflict = run_cli(
+        &state_dir,
+        Some(&mock.bin_path),
+        &["status", "--raw", "--failed"],
+        None,
+        &[],
+    );
+    assert!(!bad_status_raw_conflict.status.success());
+    let bad_log_raw_conflict = run_cli(
+        &state_dir,
+        Some(&mock.bin_path),
+        &["log", "--raw", "--max-bytes", "100", "51"],
+        None,
+        &[],
+    );
+    assert!(!bad_log_raw_conflict.status.success());
+    let bad_log_id_with_group = run_cli(
+        &state_dir,
+        Some(&mock.bin_path),
+        &["log", "-g", "gpu", "51"],
+        None,
+        &[],
+    );
+    assert!(!bad_log_id_with_group.status.success());
+
+    // - `status --state all` returns all tasks (consistent with `--all`)
+    let st_state_all = run_cli(
+        &state_dir,
+        Some(&mock.bin_path),
+        &["status", "--state", "all", "--json"],
+        None,
+        &[],
+    );
+    assert!(st_state_all.status.success());
+    let st_state_all_val: Value = serde_json::from_slice(&st_state_all.stdout).unwrap();
+    assert_eq!(st_state_all_val["tasks"].as_array().unwrap().len(), 51);
+
+    // - multi-task `log 1 2 --max-bytes 200` strictly respects `--max-bytes < 512`
+    let log_small_cap = run_cli(
+        &state_dir,
+        Some(&mock.bin_path),
+        &["log", "1", "2", "--max-bytes", "200", "--json"],
+        None,
+        &[],
+    );
+    assert!(log_small_cap.status.success());
+    let log_small_val: Value = serde_json::from_slice(&log_small_cap.stdout).unwrap();
+    for entry in log_small_val["tasks"].as_array().unwrap() {
+        assert!(entry["log"].as_str().unwrap().len() <= 200);
+    }
+
+    // - `log --limit 3` with no Running tasks (only Done + unstarted Queued) inspects 3 recent Done tasks
+    mock.set_task(
+        51,
+        json!({
+            "id": 51,
+            "group": "gpu",
+            "label": "queued-unstarted",
+            "path": tmp.path(),
+            "original_command": wrapped_cmd,
+            "status": "Queued"
+        }),
+    );
+    let log_done_limit = run_cli(
+        &state_dir,
+        Some(&mock.bin_path),
+        &["log", "--limit", "3", "--json"],
+        None,
+        &[],
+    );
+    assert!(log_done_limit.status.success());
+    let log_done_val: Value = serde_json::from_slice(&log_done_limit.stdout).unwrap();
+    let log_done_ids: Vec<u64> = log_done_val["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["task_id"].as_u64().unwrap())
+        .collect();
+    assert_eq!(log_done_ids, vec![48, 49, 50]);
+
+    // - `log -g gpu --limit 1` prefers Running/Done over trailing unstarted Queued tasks in the group
+    mock.set_task(
+        52,
+        json!({
+            "id": 52,
+            "group": "gpu",
+            "label": "gpu-running",
+            "path": tmp.path(),
+            "original_command": wrapped_cmd,
+            "status": "Running"
+        }),
+    );
+    mock.set_task(
+        53,
+        json!({
+            "id": 53,
+            "group": "gpu",
+            "label": "gpu-queued-after",
+            "path": tmp.path(),
+            "original_command": wrapped_cmd,
+            "status": "Queued"
+        }),
+    );
+    let log_grp_started = run_cli(
+        &state_dir,
+        Some(&mock.bin_path),
+        &["log", "-g", "gpu", "--limit", "1", "--json"],
+        None,
+        &[],
+    );
+    assert!(log_grp_started.status.success());
+    let log_grp_val: Value = serde_json::from_slice(&log_grp_started.stdout).unwrap();
+    assert_eq!(log_grp_val["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(log_grp_val["tasks"][0]["task_id"], 52);
+
+    // - DependencyFailed tasks do NOT dilute the 8 KiB log_tail budget of the real failing task
+    let mut dep_tasks = BTreeMap::new();
+    let mut dep_logs = BTreeMap::new();
+    dep_tasks.insert(
+        1,
+        json!({
+            "id": 1,
+            "group": "gpu",
+            "label": "root-fail",
+            "path": tmp.path(),
+            "status": {"Done": {"result": {"Failed": 1}}}
+        }),
+    );
+    dep_logs.insert(
+        1,
+        (1..=30)
+            .map(|i| format!("root-err-{i:02}: {}", "z".repeat(200)))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
+    for id in 2..=10_u64 {
+        dep_tasks.insert(
+            id,
+            json!({
+                "id": id,
+                "group": "gpu",
+                "label": format!("dep-{id}"),
+                "path": tmp.path(),
+                "status": {"Done": {"result": "DependencyFailed"}}
+            }),
+        );
+    }
+    let dep_dir = tmp.path().join("dep");
+    fs::create_dir(&dep_dir).unwrap();
+    let dep_mock = create_stateful_pueue(&dep_dir, &dep_tasks, &dep_logs);
+    let dep_state = tmp.path().join("dep-state");
+    server.clear();
+    assert!(
+        run_cli(
+            &dep_state,
+            Some(&dep_mock.bin_path),
+            &["hook", "set", "dep", "--url-stdin"],
+            Some(&format!("{}/hook\n", server.base_url())),
+            &[],
+        )
+        .status
+        .success()
+    );
+    assert!(
+        run_cli(
+            &dep_state,
+            Some(&dep_mock.bin_path),
+            &[
+                "watch",
+                "add",
+                "--tasks",
+                "1,2,3,4,5,6,7,8,9,10",
+                "--hook",
+                "dep",
+                "--mode",
+                "all",
+                "--log-tail-lines",
+                "30",
+            ],
+            None,
+            &[],
+        )
+        .status
+        .success()
+    );
+    let dep_reqs = server.received();
+    assert_eq!(dep_reqs.len(), 1);
+    let dep_payload: Value = serde_json::from_slice(&dep_reqs[0].body).unwrap();
+    let root_tail = dep_payload["tasks"][0]["log_tail"].as_str().unwrap();
+    assert!(
+        root_tail.len() > 5000,
+        "root failure should retain full 8 KiB budget (got {} bytes)",
+        root_tail.len()
+    );
+
+    // - `history --all` without numeric limit prints > 20 entries
+    for id in 25..=50_u64 {
+        assert!(
+            run_cli(
+                &state_dir,
+                Some(&mock.bin_path),
+                &["callback", &id.to_string(), "0"],
+                None,
+                &[],
+            )
+            .status
+            .success()
+        );
+    }
+    let hist_all = run_cli(
+        &state_dir,
+        Some(&mock.bin_path),
+        &["history", "--all"],
+        None,
+        &[],
+    );
+    assert!(hist_all.status.success());
+    let hist_all_lines = String::from_utf8_lossy(&hist_all.stdout).lines().count();
+    assert!(
+        hist_all_lines >= 26,
+        "history --all without count must not truncate to 20 (got {hist_all_lines})"
+    );
+}

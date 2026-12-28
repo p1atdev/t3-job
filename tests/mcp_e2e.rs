@@ -466,3 +466,186 @@ fn mcp_stdio_full_e2e_lifecycle_and_hardening() {
     let exit = child.wait().unwrap();
     assert!(exit.success());
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    clippy::cognitive_complexity,
+    reason = "MCP bounded output test covering status filters, command unwrap, and watch list limits"
+)]
+fn mcp_job_status_and_watch_list_are_bounded_and_unwrap_commands() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    let server = MockHttpServer::start();
+
+    let wrapped_cmd = "export CUDA_VISIBLE_DEVICES='' UV_CACHE_DIR='/tmp/uv'; set -- 'python3' 'train.py' '--fold' '0'; case \"$1\" in ''|-*) printf '%s\\n' 't3-job: refusing executable starting with -' >&2; exit 127 ;; *) exec \"$@\" ;; esac";
+    let mut init_tasks = BTreeMap::new();
+    for id in 1..=60_u64 {
+        let result = if id % 10 == 0 {
+            json!({"Failed": 1})
+        } else {
+            json!("Success")
+        };
+        init_tasks.insert(
+            id,
+            json!({
+                "id": id,
+                "group": "cpu-heavy",
+                "label": format!("done-{id}"),
+                "path": tmp.path(),
+                "original_command": wrapped_cmd,
+                "status": {"Done": {"result": result}}
+            }),
+        );
+    }
+    init_tasks.insert(
+        61,
+        json!({
+            "id": 61,
+            "group": "gpu",
+            "label": "live-job",
+            "path": tmp.path(),
+            "original_command": wrapped_cmd,
+            "status": "Running"
+        }),
+    );
+
+    let mock = create_stateful_pueue(tmp.path(), &init_tasks, &BTreeMap::new());
+    let mut child = Command::new(t3_job_bin())
+        .env("T3_JOB_STATE_DIR", &state_dir)
+        .env("T3_JOB_CONFIG", tmp.path().join("no-config.toml"))
+        .env("PUEUE_BIN", &mock.bin_path)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn t3-job mcp");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    // Default job_status: 1 active + 10 recent done = 11 tasks, accurate full summary, unwrapped command.
+    let (st, is_err) = call_tool(&mut stdin, &mut stdout, 1, "job_status", &json!({}));
+    assert!(!is_err, "unexpected error: {st}");
+    assert_eq!(st["summary"]["total"], 61);
+    assert_eq!(st["summary"]["active"], 1);
+    assert_eq!(st["summary"]["running"], 1);
+    assert_eq!(st["summary"]["done"], 60);
+    assert_eq!(st["summary"]["succeeded"], 54);
+    assert_eq!(st["summary"]["failed"], 6);
+    assert_eq!(st["summary"]["returned"], 11);
+    assert_eq!(st["summary"]["omitted"], 50);
+    let tasks = st["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 11);
+    assert_eq!(tasks.last().unwrap()["id"], 61);
+    assert_eq!(
+        tasks.last().unwrap()["command"],
+        "python3 train.py --fold 0"
+    );
+
+    // full_command=true preserves raw wrapper; state=active returns only active task.
+    let (st_active, is_err) = call_tool(
+        &mut stdin,
+        &mut stdout,
+        2,
+        "job_status",
+        &json!({ "state": "active", "full_command": true }),
+    );
+    assert!(!is_err);
+    assert_eq!(st_active["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(st_active["tasks"][0]["command"], wrapped_cmd);
+
+    // state=failed with limit=3 returns the 3 newest failed tasks (40, 50, 60).
+    let (st_fail, is_err) = call_tool(
+        &mut stdin,
+        &mut stdout,
+        3,
+        "job_status",
+        &json!({ "state": "failed", "limit": 3 }),
+    );
+    assert!(!is_err);
+    let fail_ids: Vec<u64> = st_fail["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_u64().unwrap())
+        .collect();
+    assert_eq!(fail_ids, vec![40, 50, 60]);
+
+    // Explicit task_ids bypasses default done omission.
+    let (st_ids, is_err) = call_tool(
+        &mut stdin,
+        &mut stdout,
+        4,
+        "job_status",
+        &json!({ "task_ids": [1, 2] }),
+    );
+    assert!(!is_err);
+    assert_eq!(st_ids["tasks"].as_array().unwrap().len(), 2);
+
+    // Validation errors on limit=0, empty task_ids, or invalid state.
+    let (_, is_err) = call_tool(
+        &mut stdin,
+        &mut stdout,
+        5,
+        "job_status",
+        &json!({ "limit": 0 }),
+    );
+    assert!(is_err);
+    let (_, is_err) = call_tool(
+        &mut stdin,
+        &mut stdout,
+        50,
+        "job_status",
+        &json!({ "task_ids": [] }),
+    );
+    assert!(is_err);
+    let (_, is_err) = call_tool(
+        &mut stdin,
+        &mut stdout,
+        6,
+        "job_status",
+        &json!({ "state": "bogus" }),
+    );
+    assert!(is_err);
+
+    // job_watch(action='list', limit=2) caps returned watchers and reports total/omitted.
+    let (_, is_err) = call_tool(
+        &mut stdin,
+        &mut stdout,
+        7,
+        "job_bind_hook",
+        &json!({
+            "alias": "h1",
+            "webhook_url": format!("{}/hook", server.base_url())
+        }),
+    );
+    assert!(!is_err);
+    for id in [1_u64, 2, 3, 4] {
+        let (_, is_err) = call_tool(
+            &mut stdin,
+            &mut stdout,
+            10 + id.cast_signed(),
+            "job_watch",
+            &json!({ "action": "add", "task_ids": [id], "hook_alias": "h1" }),
+        );
+        assert!(!is_err);
+    }
+    let (wlist, is_err) = call_tool(
+        &mut stdin,
+        &mut stdout,
+        20,
+        "job_watch",
+        &json!({ "action": "list", "include_inactive": true, "limit": 2 }),
+    );
+    assert!(!is_err, "unexpected error: {wlist}");
+    assert_eq!(wlist["total"], 4);
+    assert_eq!(wlist["returned"], 2);
+    assert_eq!(wlist["omitted"], 2);
+    assert_eq!(wlist["watchers"].as_array().unwrap().len(), 2);
+
+    drop(stdin);
+    let exit = child.wait().unwrap();
+    assert!(exit.success());
+}

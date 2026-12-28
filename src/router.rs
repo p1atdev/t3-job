@@ -12,6 +12,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::config::RuntimePaths;
+use crate::format::truncate_bytes_utf8;
 use crate::security::{SecretString, constant_time_eq, validate_thread_id};
 use crate::store::{StateStore, StoredDispatch};
 
@@ -20,6 +21,8 @@ pub const DEFAULT_ROUTER_MODEL: &str = "t3-job-router";
 
 const MAX_HEADER_BYTES: usize = 32 * 1024;
 const MAX_BODY_BYTES: usize = 1024 * 1024;
+const MAX_ROUTER_NOTIFICATION_TASKS: usize = 30;
+const MAX_ROUTER_NOTIFICATION_BYTES: usize = 24_576;
 const MAX_ACTIVE_CONNECTIONS: usize = 32;
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const REJECT_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
@@ -1004,6 +1007,10 @@ fn parse_webhook_data_open_tag(bytes: &[u8]) -> Option<(usize, String)> {
 }
 
 fn format_thread_notification(stored: &StoredDispatch) -> String {
+    const FOOTER: &str =
+        "Proceed with inspecting outputs/logs and continuing the next step of your workflow.";
+    const OMITTED_RESERVE_BYTES: usize = 128;
+
     let payload: Option<Value> = serde_json::from_str(&stored.payload_json).ok();
     let mut lines = Vec::new();
     lines.push(format!(
@@ -1012,6 +1019,7 @@ fn format_thread_notification(stored: &StoredDispatch) -> String {
     ));
 
     if let Some(p) = &payload {
+        let triggered_by_task_id = p.get("triggered_by_task_id").and_then(Value::as_u64);
         if let Some(label) = p.get("label").and_then(Value::as_str) {
             lines.push(format!("watch_label: {label}"));
         }
@@ -1028,19 +1036,62 @@ fn format_thread_notification(stored: &StoredDispatch) -> String {
             ));
         }
         if let Some(tasks) = p.get("tasks").and_then(Value::as_array) {
-            append_task_lines(&mut lines, tasks);
+            let used_bytes: usize = lines.iter().map(|l| l.len() + 1).sum();
+            let reserved = FOOTER.len() + 1 + OMITTED_RESERVE_BYTES;
+            let body_budget = MAX_ROUTER_NOTIFICATION_BYTES.saturating_sub(used_bytes + reserved);
+            append_task_lines(&mut lines, tasks, triggered_by_task_id, body_budget);
         }
     }
 
-    lines.push(
-        "Proceed with inspecting outputs/logs and continuing the next step of your workflow."
-            .to_string(),
-    );
-    lines.join("\n")
+    lines.push(FOOTER.to_string());
+    let joined = lines.join("\n");
+    if joined.len() <= MAX_ROUTER_NOTIFICATION_BYTES {
+        joined
+    } else {
+        let (bounded, _) = truncate_bytes_utf8(
+            &joined,
+            MAX_ROUTER_NOTIFICATION_BYTES,
+            "\n...[notification truncated]",
+        );
+        bounded
+    }
 }
 
-fn append_task_lines(lines: &mut Vec<String>, tasks: &[Value]) {
-    for task in tasks {
+fn task_notification_tier(task: &Value, triggered_by_task_id: Option<u64>) -> u8 {
+    let tid = task.get("id").and_then(Value::as_u64);
+    if triggered_by_task_id.is_some() && tid == triggered_by_task_id {
+        return 0;
+    }
+    let has_log_tail = task
+        .get("log_tail")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty());
+    match task.get("status").and_then(Value::as_str) {
+        Some("Failed" | "FailedToSpawn" | "Killed") => 1,
+        _ if has_log_tail => 1,
+        Some("DependencyFailed") => 2,
+        Some("Success") => 4,
+        _ => 3,
+    }
+}
+
+fn append_task_lines(
+    lines: &mut Vec<String>,
+    tasks: &[Value],
+    triggered_by_task_id: Option<u64>,
+    byte_budget: usize,
+) {
+    let mut ordered: Vec<&Value> = tasks.iter().collect();
+    if ordered.len() > MAX_ROUTER_NOTIFICATION_TASKS || byte_budget < MAX_ROUTER_NOTIFICATION_BYTES
+    {
+        ordered.sort_by_key(|t| task_notification_tier(t, triggered_by_task_id));
+    }
+
+    let mut used_bytes = 0usize;
+    let mut rendered_tasks = 0usize;
+    let max_tasks = ordered.len().min(MAX_ROUTER_NOTIFICATION_TASKS);
+
+    for (idx, task) in ordered.into_iter().take(max_tasks).enumerate() {
         let tid = task.get("id").and_then(Value::as_u64).unwrap_or(0);
         let group = task.get("group").and_then(Value::as_str).unwrap_or("-");
         let label = task.get("label").and_then(Value::as_str).unwrap_or("-");
@@ -1049,18 +1100,64 @@ fn append_task_lines(lines: &mut Vec<String>, tasks: &[Value]) {
             .get("exit_code")
             .and_then(Value::as_i64)
             .map_or_else(|| "-".to_string(), |c| c.to_string());
-        lines.push(format!(
+        let summary_line = format!(
             "- task #{tid} (group={group}, label={label}, status={status}, exit_code={exit})"
-        ));
+        );
+        let summary_cost = summary_line.len() + 1;
+        if rendered_tasks > 0 && used_bytes + summary_cost > byte_budget {
+            break;
+        }
+        lines.push(summary_line);
+        used_bytes += summary_cost;
+        rendered_tasks += 1;
+
         if let Some(tail) = task
             .get("log_tail")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
         {
-            let fence = safe_backtick_fence(tail);
-            lines.push(format!("  log_tail:\n{fence}text\n{tail}\n{fence}"));
+            // Reserve room so subsequent summary lines in the window are never starved by one huge log.
+            let remaining_tasks = max_tasks.saturating_sub(idx + 1);
+            let reserve_for_summaries = remaining_tasks.saturating_mul(96).min(byte_budget / 2);
+            let log_budget_end = byte_budget.saturating_sub(reserve_for_summaries);
+            append_bounded_log_tail(lines, tail, log_budget_end, &mut used_bytes);
         }
     }
+
+    let omitted = tasks.len().saturating_sub(rendered_tasks);
+    if omitted > 0 {
+        lines.push(format!(
+            "- ... (+{omitted} more task(s) omitted; inspect with job_status / job_log)"
+        ));
+    }
+}
+
+fn append_bounded_log_tail(
+    lines: &mut Vec<String>,
+    tail: &str,
+    byte_budget: usize,
+    used_bytes: &mut usize,
+) {
+    const MIN_VISIBLE_LOG_BYTES: usize = 64;
+    let remaining = byte_budget.saturating_sub(*used_bytes);
+    let fence = safe_backtick_fence(tail);
+    let wrapper_overhead =
+        "  log_tail:\n".len() + fence.len() + "text\n".len() + 1 + fence.len() + 1;
+    if remaining < wrapper_overhead + MIN_VISIBLE_LOG_BYTES {
+        let omitted_note =
+            "  log_tail: (omitted due to notification size cap; inspect with job_log)";
+        if remaining > omitted_note.len() {
+            lines.push(omitted_note.to_string());
+            *used_bytes += omitted_note.len() + 1;
+        }
+        return;
+    }
+    let tail_budget = remaining - wrapper_overhead;
+    let (bounded_tail, _) = truncate_bytes_utf8(tail, tail_budget, "\n...[truncated]");
+    let final_fence = safe_backtick_fence(&bounded_tail);
+    let block = format!("  log_tail:\n{final_fence}text\n{bounded_tail}\n{final_fence}");
+    *used_bytes += block.len() + 1;
+    lines.push(block);
 }
 
 fn safe_backtick_fence(content: &str) -> String {
@@ -1645,5 +1742,113 @@ mod tests {
         assert!(!is_allowed_loopback_host("evil.example:18789"));
         assert!(!is_allowed_loopback_host("127.0.0.1.evil.com:18789"));
         assert!(!is_allowed_loopback_host("127.0.0.1:notaport"));
+    }
+
+    #[test]
+    fn router_notification_prioritizes_failures_and_caps_tasks_and_bytes() {
+        let mut tasks = Vec::new();
+        for id in 1..=45_u64 {
+            tasks.push(json!({
+                "id": id,
+                "group": "cpu-heavy",
+                "label": format!("ok-{id}"),
+                "status": "Success",
+                "exit_code": 0
+            }));
+        }
+        for id in 46..=50_u64 {
+            tasks.push(json!({
+                "id": id,
+                "group": "gpu",
+                "label": format!("fail-{id}"),
+                "status": "Failed",
+                "exit_code": 1,
+                "log_tail": "E".repeat(6000)
+            }));
+        }
+        let payload = json!({
+            "dispatch_id": 77,
+            "event": "job.watch.failed",
+            "watch_id": "w_big",
+            "label": "big-batch",
+            "summary": { "total": 50, "succeeded": 45, "failed": 5, "pending": 0 },
+            "tasks": tasks
+        });
+        let stored = StoredDispatch {
+            id: 77,
+            watch_id: "w_big".to_string(),
+            hook_alias: "router".to_string(),
+            event: "job.watch.failed".to_string(),
+            outcome: "failed".to_string(),
+            status: "delivered".to_string(),
+            payload_json: payload.to_string(),
+            router_forwarded_at: None,
+            thread_id: Some("thread-1".to_string()),
+            watcher_state: Some("delivered".to_string()),
+        };
+
+        let msg = format_thread_notification(&stored);
+        assert!(
+            msg.len() <= MAX_ROUTER_NOTIFICATION_BYTES,
+            "notification exceeded byte cap: {}",
+            msg.len()
+        );
+        assert!(msg.contains("task #46"));
+        assert!(msg.contains("task #49"));
+        assert!(msg.contains("task #50"));
+        assert!(
+            msg.contains("Proceed with inspecting outputs/logs"),
+            "footer must never be dropped"
+        );
+        // Every opened fenced code block must be cleanly closed.
+        let fence_lines = msg.lines().filter(|l| l.starts_with("```")).count();
+        assert_eq!(fence_lines % 2, 0, "unclosed markdown code fence:\n{msg}");
+
+        // all-or-fail batch: 35 Queued tasks followed by a single Failed triggering task (#36)
+        let mut aof_tasks = Vec::new();
+        for id in 1..=35_u64 {
+            aof_tasks.push(json!({
+                "id": id,
+                "group": "gpu",
+                "label": format!("queued-{id}"),
+                "status": "Queued"
+            }));
+        }
+        aof_tasks.push(json!({
+            "id": 36,
+            "group": "gpu",
+            "label": "trigger-fail",
+            "status": "Failed",
+            "exit_code": 2,
+            "log_tail": "fatal: OOM on fold 36"
+        }));
+        let aof_payload = json!({
+            "dispatch_id": 78,
+            "event": "job.watch.failed",
+            "watch_id": "w_aof",
+            "triggered_by_task_id": 36,
+            "summary": { "total": 36, "succeeded": 0, "failed": 1, "pending": 35 },
+            "tasks": aof_tasks
+        });
+        let aof_stored = StoredDispatch {
+            id: 78,
+            watch_id: "w_aof".to_string(),
+            hook_alias: "router".to_string(),
+            event: "job.watch.failed".to_string(),
+            outcome: "failed".to_string(),
+            status: "delivered".to_string(),
+            payload_json: aof_payload.to_string(),
+            router_forwarded_at: None,
+            thread_id: Some("thread-1".to_string()),
+            watcher_state: Some("delivered".to_string()),
+        };
+        let aof_msg = format_thread_notification(&aof_stored);
+        assert!(
+            aof_msg.contains("task #36"),
+            "failed task #36 must not be displaced by Queued tasks"
+        );
+        assert!(aof_msg.contains("fatal: OOM on fold 36"));
+        assert!(aof_msg.contains("more task(s) omitted"));
+        assert!(aof_msg.contains("Proceed with inspecting outputs/logs"));
     }
 }

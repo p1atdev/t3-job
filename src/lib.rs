@@ -1,5 +1,6 @@
 pub mod cli;
 pub mod config;
+pub mod format;
 pub mod fs_sec;
 pub mod mcp;
 pub mod pueue;

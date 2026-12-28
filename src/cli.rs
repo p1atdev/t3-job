@@ -1,4 +1,5 @@
-use std::io::{self, Read};
+use std::collections::BTreeMap;
+use std::io::{self, Read, Write};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
@@ -7,8 +8,16 @@ use serde::Deserialize;
 
 use crate::AppContext;
 use crate::config::{current_thread_id_from_env, parse_env_assignment};
+use crate::format::{
+    DEFAULT_COMMAND_DISPLAY_CHARS, DEFAULT_HISTORY_COMMAND_CHARS, DEFAULT_RECENT_DONE,
+    DEFAULT_STATUS_LIMIT, DEFAULT_WATCH_LIST_LIMIT, StatusFilter, StatusQuery, StatusSummary,
+    StatusView, build_status_view, format_command_for_display, truncate_chars,
+};
 use crate::fs_sec::{read_secret_file_utf8, read_secure_tail_lines};
-use crate::pueue::{SubmitRequest, parse_priority, parse_task_id_list, prepare_pueue_add};
+use crate::pueue::{
+    PueueTaskInfo, SubmitRequest, TaskLifecycle, parse_priority, parse_task_id_list,
+    prepare_pueue_add,
+};
 use crate::router::{DEFAULT_ROUTER_BIND, DEFAULT_ROUTER_MODEL, RouterConfig, RouterServer};
 use crate::security::{SecretString, SignatureEncoding, validate_alias, validate_thread_id};
 use crate::store::{DEFAULT_LOG_TAIL_LINES, HookUpsertParams, WatchMode};
@@ -19,6 +28,13 @@ use crate::watcher::{
 const MAX_STDIN_SECRET_BYTES: usize = 64 * 1024;
 const MAX_STDIN_SECRET_BYTES_U64: u64 = 64 * 1024;
 const DEFAULT_WATCH_RETENTION_DAYS: u32 = 14;
+const DEFAULT_CLI_LOG_LINES: usize = 50;
+const DEFAULT_CLI_LOG_BYTES: usize = 16_384;
+const DEFAULT_CLI_LOG_MULTI_TOTAL_BYTES: usize = 32_768;
+const DEFAULT_CLI_LOG_TASK_LIMIT: usize = 5;
+const DEFAULT_HISTORY_MAX_LIMIT: usize = 200;
+const CLI_STATUS_CMD_MAX_CHARS: usize = 120;
+const CLI_STATUS_LABEL_MAX_CHARS: usize = 32;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -43,16 +59,10 @@ pub struct Cli {
 pub enum Commands {
     /// Enqueue a job into pueue with resource/lock guards and optional webhook watch
     Submit(SubmitArgs),
-    /// Show queue status (forwards arguments to `pueue status`)
-    Status {
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
-    },
-    /// Show task logs (forwards arguments to `pueue log`)
-    Log {
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
-    },
+    /// Show bounded queue status summary and recent/active tasks (use --raw for raw `pueue status`)
+    Status(StatusArgs),
+    /// Show bounded task logs without wrapper/padding noise (use --raw for raw `pueue log`)
+    Log(LogArgs),
     /// Follow running task output (forwards arguments to `pueue follow`)
     Follow {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -77,11 +87,8 @@ pub enum Commands {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// Show last N completed jobs as JSONL (default: 20)
-    History {
-        /// Number of most recent entries to print
-        limit: Option<String>,
-    },
+    /// Show last N completed jobs as JSONL (default: 20, capped at 200 unless --all)
+    History(HistoryArgs),
     /// Idempotently configure groups in pueued from config.toml
     SetupGroups,
     /// Manage registered T3 Code webhook hooks
@@ -214,6 +221,115 @@ pub struct SubmitArgs {
 }
 
 #[derive(Debug, Args)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "flat CLI flags required by clap Args"
+)]
+pub struct StatusArgs {
+    /// Filter to a single queue group
+    #[arg(short = 'g', long)]
+    pub group: Option<String>,
+
+    /// Filter by task state: default, active, running, queued, done, succeeded, failed, all
+    #[arg(long)]
+    pub state: Option<String>,
+
+    /// Show only active (non-Done) tasks
+    #[arg(long, conflicts_with_all = ["all", "failed", "state"])]
+    pub active: bool,
+
+    /// Show all tasks (bypasses default done truncation unless --limit is set)
+    #[arg(short = 'a', long, conflicts_with_all = ["active", "failed", "state"])]
+    pub all: bool,
+
+    /// Show only failed tasks
+    #[arg(long, conflicts_with_all = ["active", "all", "state"])]
+    pub failed: bool,
+
+    /// Max tasks to display (default: 30; 0 = unlimited)
+    #[arg(short = 'n', long)]
+    pub limit: Option<usize>,
+
+    /// Number of most recent done tasks included in default view (default: 10)
+    #[arg(long)]
+    pub recent_done: Option<usize>,
+
+    /// Show raw wrapped pueue commands without unwrapping or truncation
+    #[arg(long)]
+    pub full_command: bool,
+
+    /// Emit structured JSON output
+    #[arg(short = 'j', long)]
+    pub json: bool,
+
+    /// Forward directly to raw `pueue status`
+    #[arg(
+        long,
+        conflicts_with_all = ["state", "active", "all", "failed", "limit", "recent_done", "full_command"]
+    )]
+    pub raw: bool,
+
+    /// Optional task ID(s) (or raw `pueue status` query/flags when `--raw` is set)
+    pub args: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "flat CLI flags required by clap Args"
+)]
+pub struct LogArgs {
+    /// Max trailing log lines per task (default: 50)
+    #[arg(short = 'l', short_alias = 'n', long)]
+    pub lines: Option<usize>,
+
+    /// Max log bytes per task (default: 16384; ignored with --full)
+    #[arg(long)]
+    pub max_bytes: Option<usize>,
+
+    /// Show full log output without line/byte caps (requires explicit task ID(s))
+    #[arg(short = 'f', long)]
+    pub full: bool,
+
+    /// Filter to a single queue group (inspects up to --limit most recent tasks)
+    #[arg(short = 'g', long)]
+    pub group: Option<String>,
+
+    /// Max tasks to display when using --group or omitting task IDs (default: 5, or 1 for recent done)
+    #[arg(long)]
+    pub limit: Option<usize>,
+
+    /// Show raw wrapped pueue command in header
+    #[arg(long)]
+    pub full_command: bool,
+
+    /// Emit structured JSON output
+    #[arg(short = 'j', long)]
+    pub json: bool,
+
+    /// Forward directly to raw `pueue log`
+    #[arg(long, conflicts_with_all = ["max_bytes", "limit", "full_command"])]
+    pub raw: bool,
+
+    /// Task ID(s) to inspect (pass `--` before raw pueue flags with --raw)
+    pub args: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct HistoryArgs {
+    /// Number of most recent entries to print (default: 20, capped at 200 unless --all)
+    pub limit: Option<String>,
+
+    /// Disable the 200-entry safety cap
+    #[arg(long)]
+    pub all: bool,
+
+    /// Print raw wrapped pueue commands without unwrapping or truncation
+    #[arg(long)]
+    pub full_command: bool,
+}
+
+#[derive(Debug, Args)]
 pub struct PauseArgs {
     /// Wait for running tasks to finish instead of sending SIGSTOP
     #[arg(short = 'w', long)]
@@ -308,6 +424,9 @@ pub enum WatchAction {
     List {
         #[arg(long)]
         all: bool,
+        /// Max watchers to display (default: 50; 0 = unlimited)
+        #[arg(short = 'n', long, default_value_t = DEFAULT_WATCH_LIST_LIMIT)]
+        limit: usize,
         #[arg(long)]
         json: bool,
     },
@@ -386,16 +505,8 @@ pub fn run(cli: Cli) -> Result<i32> {
 
     match cli.command {
         Commands::Submit(args) => cmd_submit(&ctx, args),
-        Commands::Status { args } => {
-            let mut full = vec!["status".to_string()];
-            full.extend(args);
-            ctx.pueue.passthrough(&full)
-        }
-        Commands::Log { args } => {
-            let mut full = vec!["log".to_string()];
-            full.extend(args);
-            ctx.pueue.passthrough(&full)
-        }
+        Commands::Status(args) => cmd_status(&ctx, args),
+        Commands::Log(args) => cmd_log(&ctx, &args),
         Commands::Follow { args } => {
             let mut full = vec!["follow".to_string()];
             full.extend(args);
@@ -424,7 +535,7 @@ pub fn run(cli: Cli) -> Result<i32> {
             full.extend(args);
             ctx.pueue.passthrough(&full)
         }
-        Commands::History { limit } => cmd_history(&ctx, limit.as_deref()),
+        Commands::History(args) => cmd_history(&ctx, &args),
         Commands::SetupGroups => {
             let out = ctx.pueue.setup_groups(&ctx.config)?;
             print!("{out}");
@@ -709,8 +820,9 @@ fn cmd_start(ctx: &AppContext, args: StartArgs) -> Result<i32> {
     ctx.pueue.passthrough(&pueue_args)
 }
 
-fn cmd_history(ctx: &AppContext, limit_raw: Option<&str>) -> Result<i32> {
-    let limit: usize = match limit_raw {
+fn cmd_history(ctx: &AppContext, args: &HistoryArgs) -> Result<i32> {
+    let parsed_limit: usize = match args.limit.as_deref() {
+        None if args.all => usize::MAX,
         None => 20,
         Some(raw) => {
             if raw.is_empty() || raw.contains('\n') || !raw.bytes().all(|b| b.is_ascii_digit()) {
@@ -722,14 +834,23 @@ fn cmd_history(ctx: &AppContext, limit_raw: Option<&str>) -> Result<i32> {
     };
 
     // [P1-7] Match `tail -n 0`: exit immediately with empty output.
-    if limit == 0 {
+    if parsed_limit == 0 {
         return Ok(0);
     }
+
+    let limit = if !args.all && parsed_limit > DEFAULT_HISTORY_MAX_LIMIT {
+        eprintln!(
+            "t3-job history: capped at {DEFAULT_HISTORY_MAX_LIMIT} entries (pass --all to print all {parsed_limit})"
+        );
+        DEFAULT_HISTORY_MAX_LIMIT
+    } else {
+        parsed_limit
+    };
 
     // [P1-7 & R2-P2-1] When T3_JOB_HISTORY_FILE / RACING_JOB_HISTORY_FILE is explicitly overridden,
     // inspect via symlink_metadata so dangling symlinks are fail-closed rejected.
     if ctx.paths.history_path_overridden {
-        return print_history_file(&ctx.paths.history_path, limit);
+        return print_history_file(&ctx.paths.history_path, limit, args.full_command);
     }
 
     match std::fs::symlink_metadata(&ctx.paths.db_path) {
@@ -743,8 +864,15 @@ fn cmd_history(ctx: &AppContext, limit_raw: Option<&str>) -> Result<i32> {
             let store = ctx.open_store()?;
             let rows = store.read_history(limit)?;
             if !rows.is_empty() {
-                for r in rows {
-                    println!("{}", serde_json::to_string(&r)?);
+                for mut r in rows {
+                    if !args.full_command {
+                        r.command = r.command.map(|raw| {
+                            format_command_for_display(&raw, Some(DEFAULT_HISTORY_COMMAND_CHARS))
+                        });
+                    }
+                    if !write_stdout_line(&serde_json::to_string(&r)?)? {
+                        return Ok(0);
+                    }
                 }
                 return Ok(0);
             }
@@ -756,13 +884,13 @@ fn cmd_history(ctx: &AppContext, limit_raw: Option<&str>) -> Result<i32> {
         }
     }
 
-    print_history_file(&ctx.paths.history_path, limit)
+    print_history_file(&ctx.paths.history_path, limit, args.full_command)
 }
 
-fn print_history_file(path: &std::path::Path, limit: usize) -> Result<i32> {
+fn print_history_file(path: &std::path::Path, limit: usize, full_command: bool) -> Result<i32> {
     match std::fs::symlink_metadata(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            println!("No job history yet ({})", path.display());
+            let _ = write_stdout_line(&format!("No job history yet ({})", path.display()))?;
             return Ok(0);
         }
         Err(e) => {
@@ -779,9 +907,542 @@ fn print_history_file(path: &std::path::Path, limit: usize) -> Result<i32> {
         }
     }
     for line in read_secure_tail_lines(path, limit)? {
-        println!("{line}");
+        let formatted = if full_command {
+            line
+        } else {
+            compact_history_jsonl_line(&line)
+        };
+        if !write_stdout_line(&formatted)? {
+            return Ok(0);
+        }
     }
     Ok(0)
+}
+
+fn compact_history_jsonl_line(line: &str) -> String {
+    let Ok(mut val) = serde_json::from_str::<serde_json::Value>(line) else {
+        return line.to_string();
+    };
+    let Some(obj) = val.as_object_mut() else {
+        return line.to_string();
+    };
+    if let Some(raw_cmd) = obj.get("command").and_then(serde_json::Value::as_str) {
+        let compact = format_command_for_display(raw_cmd, Some(DEFAULT_HISTORY_COMMAND_CHARS));
+        obj.insert("command".to_string(), serde_json::Value::String(compact));
+        return serde_json::to_string(&val).unwrap_or_else(|_| line.to_string());
+    }
+    line.to_string()
+}
+
+fn write_stdout_line(line: &str) -> Result<bool> {
+    let mut out = io::stdout().lock();
+    match writeln!(out, "{line}") {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(false),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn cmd_status(ctx: &AppContext, args: StatusArgs) -> Result<i32> {
+    if args.raw {
+        return passthrough_pueue_status(ctx, &args);
+    }
+
+    let task_ids = if args.args.is_empty() {
+        None
+    } else if let Some(ids) = try_parse_cli_task_ids(&args.args) {
+        Some(ids)
+    } else {
+        bail!(
+            "expected numeric task ID(s) (pass --raw to forward pueue status query/flags to `pueue status`)"
+        );
+    };
+
+    let filter = if args.active {
+        StatusFilter::Active
+    } else if args.all {
+        StatusFilter::All
+    } else if args.failed {
+        StatusFilter::Failed
+    } else if let Some(raw) = &args.state {
+        StatusFilter::parse(raw)?
+    } else {
+        StatusFilter::Default
+    };
+
+    let limit = match args.limit {
+        Some(0) => None,
+        Some(n) => Some(n),
+        None if filter == StatusFilter::All || task_ids.is_some() => None,
+        None => Some(DEFAULT_STATUS_LIMIT),
+    };
+
+    let status = ctx.pueue.status_json()?;
+    let group_summaries = compute_group_summaries(&status.tasks);
+    let view = build_status_view(
+        status,
+        &StatusQuery {
+            group: args.group,
+            task_ids,
+            filter,
+            limit,
+            recent_done: args.recent_done.unwrap_or(DEFAULT_RECENT_DONE),
+            full_command: args.full_command,
+            command_max_chars: if args.json {
+                DEFAULT_COMMAND_DISPLAY_CHARS
+            } else {
+                CLI_STATUS_CMD_MAX_CHARS
+            },
+        },
+    );
+
+    if args.json {
+        let _ = write_stdout_line(&serde_json::to_string_pretty(&view)?)?;
+        return Ok(0);
+    }
+
+    print_compact_status(&view, &group_summaries)?;
+    Ok(0)
+}
+
+fn passthrough_pueue_status(ctx: &AppContext, args: &StatusArgs) -> Result<i32> {
+    let mut full = vec!["status".to_string()];
+    if let Some(g) = &args.group {
+        full.push("-g".to_string());
+        full.push(g.clone());
+    }
+    if args.json {
+        full.push("--json".to_string());
+    }
+    full.extend(args.args.clone());
+    ctx.pueue.passthrough(&full)
+}
+
+fn try_parse_cli_task_ids(raw_args: &[String]) -> Option<Vec<u64>> {
+    let mut ids = Vec::new();
+    for raw in raw_args {
+        let parsed = parse_task_id_list(raw).ok()?;
+        ids.extend(parsed);
+    }
+    if ids.is_empty() { None } else { Some(ids) }
+}
+
+fn compute_group_summaries(
+    tasks: &BTreeMap<u64, PueueTaskInfo>,
+) -> BTreeMap<String, StatusSummary> {
+    let mut map: BTreeMap<String, StatusSummary> = BTreeMap::new();
+    for task in tasks.values() {
+        let g = task.group.as_deref().unwrap_or("default").to_string();
+        map.entry(g).or_default().record(&task.lifecycle);
+    }
+    map
+}
+
+fn print_compact_status(
+    view: &StatusView,
+    group_summaries: &BTreeMap<String, StatusSummary>,
+) -> Result<()> {
+    for (name, gval) in &view.groups {
+        let parallel = gval
+            .get("parallel_tasks")
+            .and_then(serde_json::Value::as_u64)
+            .map_or_else(|| "?".to_string(), |p| p.to_string());
+        let gstate = gval
+            .get("status")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("Unknown");
+        let gs = group_summaries.get(name).cloned().unwrap_or_default();
+        let line = format!(
+            "Group \"{name}\" (parallel={parallel}, {gstate}): running={} queued={} done={} (ok={} fail={})",
+            gs.running, gs.queued, gs.done, gs.succeeded, gs.failed
+        );
+        if !write_stdout_line(&line)? {
+            return Ok(());
+        }
+    }
+
+    if view.tasks.is_empty() {
+        let _ = write_stdout_line("No matching tasks.")?;
+        return Ok(());
+    }
+
+    let id_w = view
+        .tasks
+        .iter()
+        .map(|t| t.id.to_string().len())
+        .max()
+        .unwrap_or(2)
+        .max(2);
+    let grp_w = view
+        .tasks
+        .iter()
+        .map(|t| t.group.as_deref().unwrap_or("-").len())
+        .max()
+        .unwrap_or(5)
+        .clamp(5, 16);
+    let st_w = view
+        .tasks
+        .iter()
+        .map(|t| format_task_status_cell(t).len())
+        .max()
+        .unwrap_or(6)
+        .clamp(6, 18);
+    let lbl_w = view
+        .tasks
+        .iter()
+        .map(|t| {
+            t.label
+                .as_deref()
+                .map_or(1, |s| s.chars().count().min(CLI_STATUS_LABEL_MAX_CHARS))
+        })
+        .max()
+        .unwrap_or(5)
+        .clamp(5, CLI_STATUS_LABEL_MAX_CHARS);
+
+    let header = format!(
+        "{:<id_w$}  {:<grp_w$}  {:<st_w$}  {:>7}  {:<lbl_w$}  COMMAND",
+        "ID", "GROUP", "STATUS", "DUR", "LABEL"
+    );
+    if !write_stdout_line(&header)? {
+        return Ok(());
+    }
+
+    for task in &view.tasks {
+        let group = sanitize_single_line(task.group.as_deref().unwrap_or("-"));
+        let status = sanitize_single_line(&format_task_status_cell(task));
+        let dur = format_duration_short(task.duration_secs);
+        let label = task.label.as_deref().map_or_else(
+            || "-".to_string(),
+            |s| truncate_chars(&sanitize_single_line(s), CLI_STATUS_LABEL_MAX_CHARS),
+        );
+        let cmd = task
+            .command
+            .as_deref()
+            .map_or_else(|| "-".to_string(), sanitize_single_line);
+        let row = format!(
+            "{:<id_w$}  {:<grp_w$}  {:<st_w$}  {:>7}  {:<lbl_w$}  {cmd}",
+            task.id, group, status, dur, label
+        );
+        if !write_stdout_line(&row)? {
+            return Ok(());
+        }
+    }
+
+    if view.summary.omitted > 0 {
+        let footer = format!(
+            "Showing {} of {} tasks ({} omitted; active={}, done={} [ok={}, fail={}] — use --all, --failed, --limit N, or --raw).",
+            view.summary.returned,
+            view.summary.total,
+            view.summary.omitted,
+            view.summary.active,
+            view.summary.done,
+            view.summary.succeeded,
+            view.summary.failed,
+        );
+        let _ = write_stdout_line(&footer)?;
+    }
+    Ok(())
+}
+
+fn format_task_status_cell(task: &crate::format::CompactTask) -> String {
+    match (task.status.as_str(), task.exit_code) {
+        ("Failed", Some(code)) => format!("Failed({code})"),
+        (other, _) => other.to_string(),
+    }
+}
+
+fn format_duration_short(secs: Option<f64>) -> String {
+    let Some(s) = secs else {
+        return "-".to_string();
+    };
+    if !s.is_finite() || s < 0.0 {
+        return "-".to_string();
+    }
+    if s < 60.0 {
+        return format!("{s:.1}s");
+    }
+    let total_secs = s.round().to_string().parse::<u64>().unwrap_or(0);
+    let mins = total_secs / 60;
+    let rem_secs = total_secs % 60;
+    if mins < 60 {
+        format!("{mins}m{rem_secs:02}s")
+    } else {
+        let hours = mins / 60;
+        let rem_mins = mins % 60;
+        format!("{hours}h{rem_mins:02}m")
+    }
+}
+
+fn sanitize_single_line(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if matches!(c, '\n' | '\r' | '\t') {
+                ' '
+            } else if c.is_control() {
+                '\u{FFFD}'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+fn cmd_log(ctx: &AppContext, args: &LogArgs) -> Result<i32> {
+    if args.raw {
+        return passthrough_pueue_log(ctx, args);
+    }
+
+    let lines = args.lines.unwrap_or(DEFAULT_CLI_LOG_LINES);
+    let max_bytes = args.max_bytes.unwrap_or(DEFAULT_CLI_LOG_BYTES);
+    if !args.full && (lines == 0 || max_bytes == 0) {
+        bail!("--lines and --max-bytes must be >= 1");
+    }
+    if args.limit == Some(0) {
+        bail!("--limit must be >= 1");
+    }
+
+    let explicit_ids = if args.args.is_empty() {
+        None
+    } else if let Some(ids) = try_parse_cli_task_ids(&args.args) {
+        Some(ids)
+    } else {
+        bail!("expected numeric task ID(s) (pass --raw to forward arbitrary flags to `pueue log`)");
+    };
+
+    if args.full && explicit_ids.is_none() {
+        bail!("--full requires explicit task ID(s), e.g. `t3-job log --full <task_id>`");
+    }
+    if explicit_ids.is_some() && (args.group.is_some() || args.limit.is_some()) {
+        bail!("cannot combine explicit task ID(s) with --group or --limit");
+    }
+
+    let status = ctx.pueue.status_json()?;
+    let (target_ids, omitted_tasks) = resolve_log_target_ids(
+        &status.tasks,
+        explicit_ids.as_deref(),
+        args.group.as_deref(),
+        args.limit,
+    );
+
+    if target_ids.is_empty() {
+        if args.json {
+            let _ = write_stdout_line(&serde_json::to_string_pretty(&serde_json::json!({
+                "tasks": [],
+                "omitted_tasks": 0,
+            }))?)?;
+        } else {
+            let _ = write_stdout_line("No matching tasks found for log inspection.")?;
+        }
+        return Ok(0);
+    }
+
+    let per_task_bytes = compute_cli_log_per_task_bytes(args.full, max_bytes, target_ids.len());
+    render_log_targets(
+        ctx,
+        args,
+        &status.tasks,
+        &target_ids,
+        omitted_tasks,
+        lines,
+        per_task_bytes,
+    )?;
+    Ok(0)
+}
+
+fn passthrough_pueue_log(ctx: &AppContext, args: &LogArgs) -> Result<i32> {
+    let mut full = vec!["log".to_string()];
+    if let Some(g) = &args.group {
+        full.push("-g".to_string());
+        full.push(g.clone());
+    }
+    if let Some(lines) = args.lines {
+        full.push("--lines".to_string());
+        full.push(lines.to_string());
+    }
+    if args.full {
+        full.push("--full".to_string());
+    }
+    if args.json {
+        full.push("--json".to_string());
+    }
+    full.extend(args.args.clone());
+    ctx.pueue.passthrough(&full)
+}
+
+fn compute_cli_log_per_task_bytes(full: bool, max_bytes: usize, task_count: usize) -> usize {
+    if full {
+        usize::MAX
+    } else if task_count > 1 {
+        DEFAULT_CLI_LOG_MULTI_TOTAL_BYTES
+            .checked_div(task_count)
+            .map_or(max_bytes, |share| share.max(512).min(max_bytes))
+    } else {
+        max_bytes
+    }
+}
+
+fn render_log_targets(
+    ctx: &AppContext,
+    args: &LogArgs,
+    tasks: &BTreeMap<u64, PueueTaskInfo>,
+    target_ids: &[u64],
+    omitted_tasks: usize,
+    lines: usize,
+    per_task_bytes: usize,
+) -> Result<()> {
+    let mut json_entries = Vec::with_capacity(target_ids.len());
+    for (idx, tid) in target_ids.iter().copied().enumerate() {
+        let log_res = if args.full {
+            ctx.pueue.task_log_full(tid)?
+        } else {
+            ctx.pueue.task_log_tail(tid, lines, per_task_bytes)?
+        };
+        if !log_res.found {
+            bail!("task {tid} not found in pueue logs");
+        }
+        let meta = tasks.get(&tid);
+        let cmd = meta.and_then(|t| t.command.as_deref()).map(|raw| {
+            if args.full_command {
+                raw.to_string()
+            } else {
+                format_command_for_display(raw, Some(DEFAULT_COMMAND_DISPLAY_CHARS))
+            }
+        });
+
+        if args.json {
+            json_entries.push(serde_json::json!({
+                "task_id": tid,
+                "group": meta.and_then(|t| t.group.as_deref()),
+                "label": meta.and_then(|t| t.label.as_deref()),
+                "status": meta.map(|t| t.lifecycle.status_label()),
+                "command": cmd,
+                "truncated": log_res.truncated,
+                "log": log_res.log,
+            }));
+        } else {
+            if idx > 0 && !write_stdout_line("")? {
+                return Ok(());
+            }
+            if !print_task_log_block(tid, meta, cmd.as_deref(), &log_res)? {
+                return Ok(());
+            }
+        }
+    }
+
+    if args.json {
+        let out = serde_json::json!({
+            "tasks": json_entries,
+            "omitted_tasks": omitted_tasks,
+        });
+        let _ = write_stdout_line(&serde_json::to_string_pretty(&out)?)?;
+    } else if omitted_tasks > 0 {
+        let _ = write_stdout_line(&format!(
+            "... ({omitted_tasks} other task(s) omitted; specify task ID(s) or --limit N)"
+        ))?;
+    }
+    Ok(())
+}
+
+fn resolve_log_target_ids(
+    tasks: &BTreeMap<u64, PueueTaskInfo>,
+    explicit_ids: Option<&[u64]>,
+    group: Option<&str>,
+    explicit_limit: Option<usize>,
+) -> (Vec<u64>, usize) {
+    if let Some(ids) = explicit_ids {
+        return (ids.to_vec(), 0);
+    }
+
+    let mut matching: Vec<&PueueTaskInfo> = tasks
+        .values()
+        .filter(|t| group.is_none_or(|g| t.group.as_deref() == Some(g)))
+        .collect();
+    matching.sort_by_key(|t| t.id);
+
+    if matching.is_empty() {
+        return (Vec::new(), 0);
+    }
+
+    let selected: Vec<u64> = if group.is_none() {
+        // Prefer started active tasks (Running/Paused); otherwise most recent Done tasks
+        // so unstarted Queued/Stashed tasks never hide a freshly failed job's log.
+        let started_active: Vec<u64> = matching
+            .iter()
+            .filter(|t| matches!(t.lifecycle, TaskLifecycle::Running | TaskLifecycle::Paused))
+            .map(|t| t.id)
+            .collect();
+        if started_active.is_empty() {
+            let done_ids: Vec<u64> = matching
+                .iter()
+                .filter(|t| matches!(t.lifecycle, TaskLifecycle::Done(_)))
+                .map(|t| t.id)
+                .collect();
+            let cap = explicit_limit.unwrap_or(1);
+            if done_ids.is_empty() {
+                let all_ids: Vec<u64> = matching.iter().map(|t| t.id).collect();
+                take_tail_ids(&all_ids, cap)
+            } else {
+                take_tail_ids(&done_ids, cap)
+            }
+        } else {
+            let cap = explicit_limit.unwrap_or(DEFAULT_CLI_LOG_TASK_LIMIT);
+            take_tail_ids(&started_active, cap)
+        }
+    } else {
+        let cap = explicit_limit.unwrap_or(DEFAULT_CLI_LOG_TASK_LIMIT);
+        let started_or_done: Vec<u64> = matching
+            .iter()
+            .filter(|t| {
+                matches!(
+                    t.lifecycle,
+                    TaskLifecycle::Running | TaskLifecycle::Paused | TaskLifecycle::Done(_)
+                )
+            })
+            .map(|t| t.id)
+            .collect();
+        if started_or_done.is_empty() {
+            let all_ids: Vec<u64> = matching.iter().map(|t| t.id).collect();
+            take_tail_ids(&all_ids, cap)
+        } else {
+            take_tail_ids(&started_or_done, cap)
+        }
+    };
+
+    let omitted = matching.len().saturating_sub(selected.len());
+    (selected, omitted)
+}
+
+fn take_tail_ids(ids: &[u64], cap: usize) -> Vec<u64> {
+    let start = ids.len().saturating_sub(cap);
+    ids.get(start..).unwrap_or(&[]).to_vec()
+}
+
+fn print_task_log_block(
+    tid: u64,
+    meta: Option<&PueueTaskInfo>,
+    cmd: Option<&str>,
+    log_res: &crate::pueue::TaskLogResult,
+) -> Result<bool> {
+    let group = sanitize_single_line(meta.and_then(|t| t.group.as_deref()).unwrap_or("-"));
+    let status = sanitize_single_line(meta.map_or("Unknown", |t| t.lifecycle.status_label()));
+    let label = sanitize_single_line(meta.and_then(|t| t.label.as_deref()).unwrap_or("-"));
+    let dur = format_duration_short(meta.and_then(|t| t.duration_secs));
+    let header = format!("=== Task #{tid} [{group}] {status} (label={label}, dur={dur}) ===");
+    if !write_stdout_line(&header)? {
+        return Ok(false);
+    }
+    if let Some(c) = cmd
+        && !write_stdout_line(&format!("cmd: {}", sanitize_single_line(c)))?
+    {
+        return Ok(false);
+    }
+    if log_res.log.is_empty() {
+        return write_stdout_line("(no output)");
+    }
+    if log_res.truncated && !write_stdout_line("(truncated to trailing output)")? {
+        return Ok(false);
+    }
+    write_stdout_line(&log_res.log)
 }
 
 fn cmd_hook(ctx: &AppContext, action: HookAction) -> Result<i32> {
@@ -949,7 +1610,7 @@ fn cmd_watch(ctx: &AppContext, action: WatchAction) -> Result<i32> {
     let mut store = ctx.open_store()?;
     match action {
         WatchAction::Add(args) => cmd_watch_add(ctx, &mut store, args)?,
-        WatchAction::List { all, json } => cmd_watch_list(&store, all, json)?,
+        WatchAction::List { all, limit, json } => cmd_watch_list(&store, all, limit, json)?,
         WatchAction::Cancel { watch_id, json } => cmd_watch_cancel(&mut store, &watch_id, json)?,
         WatchAction::Retry { watch_id, json } => {
             cmd_watch_retry(ctx, &mut store, watch_id.as_deref(), json)?;
@@ -1020,19 +1681,29 @@ fn cmd_watch_add(
     Ok(())
 }
 
-fn cmd_watch_list(store: &crate::store::StateStore, all: bool, json: bool) -> Result<()> {
-    let watchers = store.list_watchers(all)?;
+fn cmd_watch_list(
+    store: &crate::store::StateStore,
+    all: bool,
+    limit: usize,
+    json: bool,
+) -> Result<()> {
+    let mut watchers = store.list_watchers(all)?;
+    let total = watchers.len();
+    if limit > 0 && watchers.len() > limit {
+        watchers.truncate(limit);
+    }
+    let omitted = total.saturating_sub(watchers.len());
     if json {
-        println!("{}", serde_json::to_string_pretty(&watchers)?);
+        let _ = write_stdout_line(&serde_json::to_string_pretty(&watchers)?)?;
     } else if watchers.is_empty() {
-        println!("No watchers found.");
+        let _ = write_stdout_line("No watchers found.")?;
     } else {
         for w in watchers {
             let delivery = w.delivery_status.as_deref().unwrap_or("-");
             let http = w
                 .last_http_status
                 .map_or_else(|| "-".to_string(), |s| s.to_string());
-            println!(
+            let line = format!(
                 "{}\tstate={}\tdelivery={}\thttp={}\tmode={}\thook={}\ttasks={:?}\tlabel={}",
                 w.id,
                 w.state,
@@ -1043,6 +1714,15 @@ fn cmd_watch_list(store: &crate::store::StateStore, all: bool, json: bool) -> Re
                 w.task_ids,
                 w.label.as_deref().unwrap_or("-"),
             );
+            if !write_stdout_line(&line)? {
+                return Ok(());
+            }
+        }
+        if omitted > 0 {
+            let _ = write_stdout_line(&format!(
+                "Showing {} of {total} watchers ({omitted} omitted; use --limit 0 for all).",
+                total.saturating_sub(omitted)
+            ))?;
         }
     }
     Ok(())

@@ -243,6 +243,9 @@ fn build_submit_env(
     Ok(env_map)
 }
 
+pub(crate) const PLAIN_WRAPPER_SUFFIX: &str = "; case \"$1\" in ''|-*) printf '%s\\n' 't3-job: refusing executable starting with -' >&2; exit 127 ;; *) exec \"$@\" ;; esac";
+pub(crate) const FLOCK_WRAPPER_MARKER: &str = " /bin/sh -c 'case \"$1\" in \"\"|-*) printf \"%s\\n\" \"t3-job: refusing executable starting with -\" >&2; exit 127 ;; *) exec \"$@\" ;; esac' sh ";
+
 fn build_wrapped_command(
     config: &Config,
     req: &SubmitRequest,
@@ -278,12 +281,12 @@ fn build_wrapped_command(
             bail!("gpu lock path must not contain NUL bytes");
         }
         Ok(format!(
-            "{export_prefix}exec flock -o -- {} /bin/sh -c 'case \"$1\" in \"\"|-*) printf \"%s\\n\" \"t3-job: refusing executable starting with -\" >&2; exit 127 ;; *) exec \"$@\" ;; esac' sh {quoted_args}",
+            "{export_prefix}exec flock -o -- {}{FLOCK_WRAPPER_MARKER}{quoted_args}",
             sh_quote(gpu_lock_str)
         ))
     } else {
         Ok(format!(
-            "{export_prefix}set -- {quoted_args}; case \"$1\" in ''|-*) printf '%s\\n' 't3-job: refusing executable starting with -' >&2; exit 127 ;; *) exec \"$@\" ;; esac"
+            "{export_prefix}set -- {quoted_args}{PLAIN_WRAPPER_SUFFIX}"
         ))
     }
 }
@@ -362,6 +365,16 @@ impl DoneResult {
         !self.is_success()
     }
 
+    /// Returns `true` when the task actually ran (or may have produced process logs) and failed.
+    /// Excludes `DependencyFailed` and `FailedToSpawn` where no task output log is produced.
+    #[must_use]
+    pub const fn may_have_failure_log(&self) -> bool {
+        match self {
+            Self::Failed(_) | Self::Killed | Self::Other(_) => true,
+            Self::Success | Self::FailedToSpawn(_) | Self::DependencyFailed => false,
+        }
+    }
+
     #[must_use]
     pub const fn result_label(&self) -> &str {
         match self {
@@ -397,6 +410,11 @@ impl DoneResult {
 }
 
 impl TaskLifecycle {
+    #[must_use]
+    pub const fn is_active(&self) -> bool {
+        !matches!(self, Self::Done(_))
+    }
+
     #[must_use]
     pub const fn done_result(&self) -> Option<&DoneResult> {
         match self {
@@ -808,6 +826,39 @@ impl PueueClient {
             found: true,
             log,
             truncated,
+        })
+    }
+
+    /// [P1-3] Fetches the full output of a task via `pueue log --json --full` without leaking `task.envs`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `pueue log --json --full` fails or returns invalid JSON.
+    pub fn task_log_full(&self, task_id: u64) -> Result<TaskLogResult> {
+        let args = vec![
+            "log".to_string(),
+            "--json".to_string(),
+            "--full".to_string(),
+            task_id.to_string(),
+        ];
+        let out = self.run_captured(&args, self.timeout)?;
+        if !out.success {
+            bail!("pueue log failed for task {task_id}: {}", out.stderr.trim());
+        }
+
+        let parsed: Value = serde_json::from_str(&out.stdout)
+            .context("unexpected non-JSON output from `pueue log --json --full`")?;
+        let Some(raw_log) = extract_task_log_from_json(&parsed, task_id)? else {
+            return Ok(TaskLogResult {
+                found: false,
+                log: String::new(),
+                truncated: false,
+            });
+        };
+        Ok(TaskLogResult {
+            found: true,
+            log: raw_log,
+            truncated: false,
         })
     }
 

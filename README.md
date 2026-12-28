@@ -112,8 +112,8 @@ Register the stdio MCP server in T3 Code (via `t3_mcp_server_update` in a T3 thr
 | MCP Tool | Purpose |
 |---|---|
 | `job_submit` | Enqueue 1 or more commands (`command` or `jobs[]`); auto-attaches `default_hook` watcher unless `watch_mode: "none"` |
-| `job_watch` | `add` / `list` / `cancel` / `retry` completion join watchers (including `delivery_status` visibility) |
-| `job_status` | Structured queue groups, tasks, and optional `active_watchers` |
+| `job_watch` | `add` / `list` (bounded by `limit`, default 50) / `cancel` / `retry` completion join watchers (including `delivery_status` visibility) |
+| `job_status` | Bounded queue groups, full `summary` counts, active tasks + recent done tasks (unwrapped/truncated commands, filterable by `state` / `group` / `task_ids` / `limit`), and optional `active_watchers` |
 | `job_log` | Trailing task log with line (`1..=500`) and byte (`64..=65536`) caps |
 | `job_cancel` | Kill task(s), cancel a watcher, or remove a hook alias |
 | `job_bind_hook` | Register/update a webhook URL (+ optional HMAC secret/header/prefix/encoding/TTL/overwrite) under an alias |
@@ -282,16 +282,23 @@ t3-job watch list --all
 t3-job watch retry
 t3-job watch cancel w_...
 
-# Queue operations (thin wrappers around pueue + local history)
-t3-job status
-t3-job log 12
+# Queue operations (bounded, agent-friendly output by default; pass --raw for raw pueue passthrough)
+t3-job status                 # group summaries + active tasks + 10 most recent done tasks
+t3-job status --active        # active (Running/Queued/Paused/Stashed/Locked) tasks only
+t3-job status --failed -n 20  # 20 most recent failed tasks
+t3-job status --all           # all tasks (use --full-command to keep internal wrapper)
+t3-job status --json          # structured JSON (same compact shape as MCP job_status)
+t3-job status --raw           # raw `pueue status` table passthrough
+t3-job log 12                 # bounded trailing log (50 lines / 16 KiB, unwrapped command header)
+t3-job log 12 --full          # full log output for explicit task ID(s)
+t3-job log -g gpu --limit 3   # bounded logs for the 3 most recent tasks in group `gpu`
 t3-job follow 12
 t3-job wait 12
 t3-job kill 12
 t3-job pause --wait gpu
 t3-job start gpu
 t3-job clean
-t3-job history 20
+t3-job history 20             # JSONL with unwrapped commands (capped at 200 unless --all; --full-command for raw)
 ```
 
 ---

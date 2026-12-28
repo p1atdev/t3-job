@@ -8,7 +8,12 @@ use serde_json::{Value, json};
 
 use crate::AppContext;
 use crate::config::current_thread_id_from_env;
-use crate::pueue::{DoneResult, PreparedPueueAdd, SubmitRequest, prepare_pueue_add};
+use crate::format::{
+    DEFAULT_COMMAND_DISPLAY_CHARS, DEFAULT_RECENT_DONE, DEFAULT_STATUS_LIMIT,
+    DEFAULT_WATCH_LIST_LIMIT, MAX_RECENT_DONE, MAX_STATUS_LIMIT, MAX_WATCH_LIST_LIMIT,
+    StatusFilter, StatusQuery, build_status_view,
+};
+use crate::pueue::{PreparedPueueAdd, SubmitRequest, prepare_pueue_add};
 use crate::security::{SecretString, SignatureEncoding, validate_alias, validate_thread_id};
 use crate::store::{DEFAULT_LOG_TAIL_LINES, HookUpsertParams, WatchMode};
 use crate::watcher::{WatchSpec, add_watch_and_evaluate, retry_failed_dispatches};
@@ -21,6 +26,8 @@ const DEFAULT_MCP_LOG_LINES: usize = 50;
 const MIN_MCP_LOG_BYTES: usize = 64;
 const MAX_MCP_LOG_BYTES: usize = 65_536;
 const DEFAULT_MCP_LOG_BYTES: usize = 16_384;
+const DEFAULT_MCP_STATUS_WATCHERS_LIMIT: usize = 20;
+const MAX_MCP_STATUS_WATCHERS_LIMIT: usize = 100;
 
 /// Runs the stdio JSON-RPC 2.0 MCP server until EOF.
 ///
@@ -594,6 +601,8 @@ struct JobWatchInput {
     watch_id: Option<String>,
     #[serde(default)]
     include_inactive: bool,
+    #[serde(default)]
+    limit: Option<usize>,
 }
 
 fn tool_job_watch(ctx: &AppContext, args: Value) -> Result<Value> {
@@ -647,8 +656,22 @@ fn tool_job_watch(ctx: &AppContext, args: Value) -> Result<Value> {
             Ok(serde_json::to_value(res)?)
         }
         "list" => {
-            let watchers = store.list_watchers(input.include_inactive)?;
-            Ok(json!({ "watchers": watchers }))
+            let raw_limit = input.limit.unwrap_or(DEFAULT_WATCH_LIST_LIMIT);
+            if raw_limit == 0 {
+                bail!("`limit` must be >= 1");
+            }
+            let limit = raw_limit.min(MAX_WATCH_LIST_LIMIT);
+            let mut watchers = store.list_watchers(input.include_inactive)?;
+            let total = watchers.len();
+            watchers.truncate(limit);
+            let returned = watchers.len();
+            let omitted = total.saturating_sub(returned);
+            Ok(json!({
+                "total": total,
+                "returned": returned,
+                "omitted": omitted,
+                "watchers": watchers,
+            }))
         }
         "cancel" => {
             let wid = input
@@ -679,62 +702,84 @@ struct JobStatusInput {
     #[serde(default)]
     task_ids: Option<Vec<u64>>,
     #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    recent_done: Option<usize>,
+    #[serde(default)]
+    full_command: bool,
+    #[serde(default)]
     include_watchers: bool,
+    #[serde(default)]
+    watchers_limit: Option<usize>,
 }
 
 fn tool_job_status(ctx: &AppContext, args: Value) -> Result<Value> {
     let input: JobStatusInput = serde_json::from_value(args)?;
-    let status = ctx.pueue.status_json()?;
-
-    let groups: BTreeMap<String, Value> = match &input.group {
-        Some(g) => status.groups.into_iter().filter(|(k, _)| k == g).collect(),
-        None => status.groups,
+    if input.task_ids.as_ref().is_some_and(Vec::is_empty) {
+        bail!("`task_ids` cannot be empty; omit it to query all tasks");
+    }
+    let filter = match input.state.as_deref() {
+        Some(raw) => StatusFilter::parse(raw)?,
+        None => StatusFilter::Default,
     };
+    let limit = match input.limit {
+        Some(0) => bail!("`limit` must be >= 1"),
+        Some(n) => Some(n.min(MAX_STATUS_LIMIT)),
+        None if input.task_ids.is_some() => Some(MAX_STATUS_LIMIT),
+        None => Some(DEFAULT_STATUS_LIMIT),
+    };
+    let recent_done = input
+        .recent_done
+        .unwrap_or(DEFAULT_RECENT_DONE)
+        .min(MAX_RECENT_DONE);
 
-    let tasks: Vec<Value> = status
-        .tasks
-        .into_values()
-        .filter(|t| {
-            if let Some(g) = &input.group
-                && t.group.as_deref() != Some(g.as_str())
-            {
-                return false;
-            }
-            if let Some(ids) = &input.task_ids
-                && !ids.contains(&t.id)
-            {
-                return false;
-            }
-            true
-        })
-        .map(|t| {
-            let done = t.lifecycle.done_result();
-            json!({
-                "id": t.id,
-                "group": t.group,
-                "label": t.label,
-                "status": t.lifecycle.status_label(),
-                "exit_code": done.and_then(DoneResult::exit_code),
-                "duration_secs": t.duration_secs,
-                "path": t.path,
-                "command": t.command,
-                "enqueued_at": t.enqueued_at,
-                "start": t.start,
-                "end": t.end,
-            })
-        })
-        .collect();
+    let status = ctx.pueue.status_json()?;
+    let view = build_status_view(
+        status,
+        &StatusQuery {
+            group: input.group,
+            task_ids: input.task_ids,
+            filter,
+            limit,
+            recent_done,
+            full_command: input.full_command,
+            command_max_chars: DEFAULT_COMMAND_DISPLAY_CHARS,
+        },
+    );
 
     let mut out = serde_json::Map::new();
-    out.insert("groups".to_string(), serde_json::to_value(groups)?);
-    out.insert("tasks".to_string(), Value::Array(tasks));
+    out.insert("groups".to_string(), serde_json::to_value(view.groups)?);
+    out.insert("summary".to_string(), serde_json::to_value(view.summary)?);
+    out.insert("tasks".to_string(), serde_json::to_value(view.tasks)?);
     if input.include_watchers {
+        let raw_w_limit = input
+            .watchers_limit
+            .unwrap_or(DEFAULT_MCP_STATUS_WATCHERS_LIMIT);
+        if raw_w_limit == 0 {
+            bail!("`watchers_limit` must be >= 1");
+        }
+        let w_limit = raw_w_limit.min(MAX_MCP_STATUS_WATCHERS_LIMIT);
         let store = ctx.open_store()?;
-        let watchers = store.list_watchers(false)?;
+        let mut watchers = store.list_watchers(false)?;
+        let total_watchers = watchers.len();
+        watchers.truncate(w_limit);
+        let returned_watchers = watchers.len();
         out.insert(
             "active_watchers".to_string(),
             serde_json::to_value(watchers)?,
         );
+        if total_watchers > returned_watchers {
+            out.insert(
+                "watchers_summary".to_string(),
+                json!({
+                    "total": total_watchers,
+                    "returned": returned_watchers,
+                    "omitted": total_watchers.saturating_sub(returned_watchers),
+                }),
+            );
+        }
     }
     Ok(Value::Object(out))
 }
@@ -930,7 +975,13 @@ fn tool_def_watch() -> Value {
                 "label": { "type": "string" },
                 "log_tail_lines": { "type": "integer", "minimum": 0, "maximum": 30 },
                 "watch_id": { "type": "string" },
-                "include_inactive": { "type": "boolean" }
+                "include_inactive": { "type": "boolean" },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 200,
+                    "description": "Max watchers returned for action='list' (default: 50, max: 200)."
+                }
             },
             "required": ["action"]
         }
@@ -940,14 +991,45 @@ fn tool_def_watch() -> Value {
 fn tool_def_status() -> Value {
     json!({
         "name": "job_status",
-        "description": "Query pueue queue groups and tasks, optionally filtered by group or task IDs.",
+        "description": "Query pueue queue groups, full task-count summary, and bounded tasks (defaults to active tasks plus up to 10 most recent done tasks, with unwrapped/truncated commands to keep output compact).",
         "inputSchema": {
             "type": "object",
             "additionalProperties": false,
             "properties": {
                 "group": { "type": "string" },
-                "task_ids": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
-                "include_watchers": { "type": "boolean" }
+                "task_ids": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": { "type": "integer", "minimum": 0 }
+                },
+                "state": {
+                    "type": "string",
+                    "enum": ["default", "active", "running", "queued", "done", "succeeded", "failed", "all"],
+                    "description": "Filter by task state (default: active tasks + recent_done completed tasks)."
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 200,
+                    "description": "Maximum number of tasks to return (default: 30, max: 200)."
+                },
+                "recent_done": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 50,
+                    "description": "Number of most recent done tasks included when state='default' (default: 10, max: 50)."
+                },
+                "full_command": {
+                    "type": "boolean",
+                    "description": "Return raw wrapped pueue commands without unwrapping or truncation (default: false)."
+                },
+                "include_watchers": { "type": "boolean" },
+                "watchers_limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 100,
+                    "description": "Max active watchers returned when include_watchers=true (default: 20, max: 100)."
+                }
             }
         }
     })

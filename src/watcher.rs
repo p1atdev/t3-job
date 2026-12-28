@@ -12,6 +12,9 @@ use crate::store::{
 use crate::webhook::{DeliveryOutcome, WebhookClient};
 
 pub const MAX_FAILED_LOG_BYTES: usize = 8192;
+pub const MAX_TOTAL_WEBHOOK_LOG_BYTES: usize = 16_384;
+pub const MAX_WEBHOOK_LOG_TAIL_TASKS: usize = 8;
+const MIN_PER_TASK_WEBHOOK_LOG_BYTES: usize = 512;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct WebhookPayload {
@@ -397,24 +400,66 @@ fn build_payload(claimed: &ClaimedDispatch, pueue: &PueueClient) -> WebhookPaylo
     let mut failed = 0usize;
     let mut pending = 0usize;
 
+    // Only count tasks that may actually have process logs (exclude DependencyFailed / FailedToSpawn),
+    // and prioritize `triggered_by_task_id` so the triggering failure never loses its log slot.
+    let mut log_eligible_indices: Vec<usize> = claimed
+        .tasks
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| {
+            t.lifecycle
+                .done_result()
+                .is_some_and(DoneResult::may_have_failure_log)
+        })
+        .map(|(idx, _)| idx)
+        .collect();
+    if let Some(trig_id) = claimed.triggered_by_task_id
+        && let Some(pos) = log_eligible_indices
+            .iter()
+            .position(|&idx| claimed.tasks.get(idx).is_some_and(|t| t.id == trig_id))
+    {
+        let trig_idx = log_eligible_indices.remove(pos);
+        log_eligible_indices.insert(0, trig_idx);
+    }
+
+    let log_slots = log_eligible_indices.len().min(MAX_WEBHOOK_LOG_TAIL_TASKS);
+    let per_task_budget = MAX_TOTAL_WEBHOOK_LOG_BYTES
+        .checked_div(log_slots)
+        .map_or(0, |budget| {
+            budget.clamp(MIN_PER_TASK_WEBHOOK_LOG_BYTES, MAX_FAILED_LOG_BYTES)
+        });
+    let mut remaining_log_budget = MAX_TOTAL_WEBHOOK_LOG_BYTES;
+    let mut fetched_logs: BTreeMap<usize, String> = BTreeMap::new();
+    if max_lines > 0 && per_task_budget > 0 {
+        for idx in log_eligible_indices
+            .into_iter()
+            .take(MAX_WEBHOOK_LOG_TAIL_TASKS)
+        {
+            if remaining_log_budget < MIN_PER_TASK_WEBHOOK_LOG_BYTES {
+                break;
+            }
+            let Some(task) = claimed.tasks.get(idx) else {
+                continue;
+            };
+            let cap = per_task_budget.min(remaining_log_budget);
+            if let Ok(res) = pueue.task_log_tail(task.id, max_lines, cap)
+                && res.found
+                && !res.log.is_empty()
+            {
+                remaining_log_budget = remaining_log_budget.saturating_sub(res.log.len());
+                fetched_logs.insert(idx, res.log);
+            }
+        }
+    }
+
     let mut entries = Vec::with_capacity(claimed.tasks.len());
-    for task in &claimed.tasks {
+    for (idx, task) in claimed.tasks.iter().enumerate() {
         let done = task.lifecycle.done_result();
         match done {
             Some(r) if r.is_success() => succeeded += 1,
             Some(_) => failed += 1,
             None => pending += 1,
         }
-
-        let log_tail = if done.is_some_and(DoneResult::is_failure) && max_lines > 0 {
-            pueue
-                .task_log_tail(task.id, max_lines, MAX_FAILED_LOG_BYTES)
-                .ok()
-                .filter(|r| r.found && !r.log.is_empty())
-                .map(|r| r.log)
-        } else {
-            None
-        };
 
         entries.push(WebhookTaskEntry {
             id: task.id,
@@ -425,7 +470,7 @@ fn build_payload(claimed: &ClaimedDispatch, pueue: &PueueClient) -> WebhookPaylo
             duration_secs: task.duration_secs,
             path: task.path.clone(),
             spawn_error: done.and_then(DoneResult::spawn_error).map(String::from),
-            log_tail,
+            log_tail: fetched_logs.remove(&idx),
         });
     }
 
