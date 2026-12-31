@@ -317,7 +317,7 @@ t3-job history 20             # JSONL with unwrapped commands (capped at 200 unl
 | `T3_JOB_ROUTER_API_KEY` | Bearer key for `t3-job router` (alternative to `--api-key-file`) |
 | `T3_JOB_GPU_LOCK` | Override shared GPU flock path (highest precedence over `config.gpu_lock_path`) |
 | `T3_JOB_HISTORY_FILE` | Override `history.jsonl` path (parent dir is never `chmod`ed) |
-| `T3_JOB_WEBHOOK_RETRY_MS` | Comma-separated retry backoff schedule in ms for webhook POSTs |
+| `T3_JOB_WEBHOOK_RETRY_MS` | Base retry backoff in ms for webhook POSTs (single integer, capped at `2000`; schedule `[b, 4b, 10b]`, default `500` -> 500ms / 2s / 5s) |
 | `PUEUE_BIN` | Override `pueue` binary path (takes precedence over `config.pueue_bin`) |
 
 ### Files & Permissions
